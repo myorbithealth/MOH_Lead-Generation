@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup
 
 from ..config import settings
 from . import portal_io, routing
+from .classify import strip_quoted, unclear_classification
 from .ingest import FREEMAIL
 from .models import (
     ACTIONABLE_DISPOSITIONS,
@@ -77,6 +78,49 @@ def html_to_text(html: str | None) -> str:
     if not html:
         return ""
     return BeautifulSoup(html, "lxml").get_text("\n").strip()
+
+
+REDACTED = "[redacted]"
+INBOUND_KINDS = ("reply", "inbound", "received")
+
+
+def is_redacted(text: str | None) -> bool:
+    """True when the portal stored only its privacy placeholder ('[redacted]') or nothing at all."""
+    return not (text or "").replace(REDACTED, "").strip()
+
+
+def inbound_text(message: dict) -> str:
+    """The text of one Smartlead message-history entry (plain text first, else the HTML converted)."""
+    text = str(message.get("text") or "").strip()
+    return text or html_to_text(message.get("html") or message.get("email_body"))
+
+
+def latest_reply_text(history: Any) -> str | None:
+    """The newest reply from the lead in a Smartlead message-history response, quoted lines removed.
+
+    The portal redacts reply bodies before storing the webhook, so this is where the classifier
+    gets the words from. Smartlead answers {history: [{type: SENT|REPLY, email_body, time}]}.
+    """
+    if isinstance(history, dict):
+        messages = history.get("history") or history.get("messages") or []
+    else:
+        messages = history or []
+    inbound = [
+        m
+        for m in messages
+        if isinstance(m, dict) and str(m.get("type") or m.get("direction") or "").lower() in INBOUND_KINDS
+    ]
+    if not inbound:
+        return None
+    newest = max(inbound, key=lambda m: str(m.get("time") or m.get("received_at") or m.get("sent_at") or ""))
+    text = strip_quoted(inbound_text(newest)).strip()
+    return text or None
+
+
+REPLY_UNAVAILABLE = (
+    "Reply text unavailable: the portal stores reply bodies redacted and the Smartlead message "
+    "history has no reply yet. Re-run `leadgen outreach classify --redo-unclear` later."
+)
 
 
 def _int(value: Any) -> int | None:
@@ -206,11 +250,34 @@ class ReplyProcessor:
 
     # -- the sweep
     def run(self, limit: int = 200) -> dict[str, int]:
+        return self._sweep(portal_io.unprocessed_reply_events(self.portal, limit))
+
+    def redo(self, event_ids: list[str] | None = None, *, limit: int = 50) -> dict[str, int]:
+        """Classify again: the given events, or every event whose stored disposition is 'unclear'.
+
+        Needed when the first pass saw only the redacted body (before the Smartlead history lookup
+        existed) or when the model was unavailable. The classification row is updated in place.
+        """
+        if event_ids:
+            targets = list(event_ids)
+        else:
+            rows = self.portal.select(
+                "reply_classifications", {"disposition": "eq.unclear"}, order="created_at.asc", limit=limit
+            )
+            targets = [row["webhook_event_id"] for row in rows if row.get("webhook_event_id")]
+        events = [
+            event
+            for eid in targets
+            for event in self.portal.select("webhook_events", {"id": f"eq.{eid}"}, limit=1)
+        ]
+        return self._sweep(events, redo=True)
+
+    def _sweep(self, events: list[dict], *, redo: bool = False) -> dict[str, int]:
         stats = {"events": 0, "processed": 0, "failed": 0}
-        for event in portal_io.unprocessed_reply_events(self.portal, limit):
+        for event in events:
             stats["events"] += 1
             try:
-                disposition = self.process_event(event)
+                disposition = self.process_event(event, redo=redo)
                 portal_io.mark_event(self.portal, event["id"])
                 stats["processed"] += 1
                 stats[disposition] = stats.get(disposition, 0) + 1
@@ -223,25 +290,40 @@ class ReplyProcessor:
                     log.exception("could not record error on event %s", event.get("id"))
         return stats
 
-    def process_event(self, event: dict) -> str:
+    def process_event(self, event: dict, *, redo: bool = False) -> str:
         facts = extract_reply(event.get("payload") or {})
         contact, draft, lead_domain = self._resolve(facts)
         lead = portal_io.get_lead(self.portal, lead_domain) if lead_domain else None
 
+        unavailable = False
+        if is_redacted(facts.reply_text):
+            recovered = self._recover_reply_text(facts, contact)
+            if recovered:
+                facts.reply_text = recovered
+            else:
+                unavailable = True
+
         existing = portal_io.classification_for_event(self.portal, event["id"])
-        if existing:
+        if existing and not redo:
             c = classification_from_row(existing)
             rc = existing
             assignment = self._route(c, lead_domain, contact, lead) if needs_rep(c) else None
         else:
-            c, model = self.classifier(
-                facts.reply_text,
-                (draft or {}).get("subject") or facts.sent_subject or facts.subject,
-                (draft or {}).get("body") or facts.sent_body,
-                self._lead_context(lead),
-            )
+            if unavailable:
+                c, model = unclear_classification(REPLY_UNAVAILABLE), "none"
+            else:
+                c, model = self.classifier(
+                    facts.reply_text,
+                    (draft or {}).get("subject") or facts.sent_subject or facts.subject,
+                    (draft or {}).get("body") or facts.sent_body,
+                    self._lead_context(lead),
+                )
             assignment = self._route(c, lead_domain, contact, lead) if needs_rep(c) else None
-            rc = self._insert_classification(event, c, model, contact, draft, lead_domain, assignment)
+            row = self._classification_row(event, c, model, contact, draft, lead_domain, assignment)
+            if existing:
+                rc = self._replace_classification(existing, row, c, contact, lead_domain, lead)
+            else:
+                rc = self._insert_classification(event, row)
 
         self._update_records(c, facts, contact, draft, lead_domain, lead, assignment)
         self._write_suppressions(c, facts, lead_domain)
@@ -249,8 +331,24 @@ class ReplyProcessor:
             self._create_task(c, rc, contact, lead_domain, lead, assignment)
             if c.draft_reply:
                 self._create_draft(c, rc, facts, contact, draft, lead_domain, assignment)
-        self._update_smartlead(c, facts, contact)
+        self._update_smartlead(c, facts, contact, lead_domain)
         return c.disposition.value
+
+    def _recover_reply_text(self, facts: ReplyFacts, contact: dict | None) -> str | None:
+        """The reply's words from Smartlead's message history (the portal stores them redacted)."""
+        campaign_id = facts.campaign_id or (contact or {}).get("smartlead_campaign_id")
+        lead_id = facts.smartlead_lead_id or (contact or {}).get("smartlead_lead_id")
+        if not campaign_id or not lead_id or self.smartlead is None:
+            return None
+        try:
+            history = self.smartlead.message_history(int(campaign_id), int(lead_id))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Smartlead message history failed for lead %s: %s", lead_id, exc)
+            return None
+        text = latest_reply_text(history)
+        if text:
+            log.info("recovered the redacted reply from %s via Smartlead message history", facts.lead_email)
+        return text
 
     # -- lookups
     def _resolve(self, facts: ReplyFacts) -> tuple[dict | None, dict | None, str | None]:
@@ -286,10 +384,9 @@ class ReplyProcessor:
         )
 
     # -- writes
-    def _insert_classification(
-        self, event, c: Classification, model, contact, draft, lead_domain, assignment
-    ):
-        row = {
+    @staticmethod
+    def _classification_row(event, c: Classification, model, contact, draft, lead_domain, assignment) -> dict:
+        return {
             "webhook_event_id": event["id"],
             "contact_id": (contact or {}).get("id"),
             "lead_domain": lead_domain,
@@ -306,8 +403,24 @@ class ReplyProcessor:
             "model": model,
             "routed_to": assignment.rep_id if assignment else None,
         }
+
+    def _insert_classification(self, event, row: dict):
         inserted = portal_io.insert_ignoring_duplicates(self.portal, "reply_classifications", row)
         return inserted or portal_io.classification_for_event(self.portal, event["id"]) or row
+
+    def _replace_classification(self, existing: dict, row: dict, c, contact, lead_domain, lead) -> dict:
+        """Update the stored classification in place (redo) and retitle the rep task it opened."""
+        self.portal.patch("reply_classifications", {"id": f"eq.{existing['id']}"}, row)
+        rc = {**existing, **row}
+        title = self._task_title(c, contact, lead_domain, lead)
+        if not needs_rep(c):
+            title += " (handled automatically on re-classification)"
+        self.portal.patch(
+            "tasks",
+            {"source": f"eq.reply:{existing['id']}"},
+            {"title": title[:300], "priority": self._task_priority(c)},
+        )
+        return rc
 
     def _snooze_until(self, c: Classification) -> date | None:
         if c.disposition not in SNOOZE_DEFAULT_DAYS:
@@ -364,20 +477,30 @@ class ReplyProcessor:
         elif c.disposition == Disposition.bounce and email:
             portal_io.add_suppression(self.portal, email=email, domain=domain, reason="bounce", source=source)
 
-    def _create_task(self, c: Classification, rc: dict, contact, lead_domain, lead, assignment) -> None:
-        sla = int(self.outreach_settings.get("reply_sla_minutes") or DEFAULT_SLA_MINUTES)
+    @staticmethod
+    def _task_title(c: Classification, contact, lead_domain, lead) -> str:
         company = (lead or {}).get("company_name") or lead_domain or (contact or {}).get("email") or "unknown"
         title = f"Reply ({c.disposition.value.replace('_', ' ')}): {company}"
         if c.referral and (c.referral.name or c.referral.email):
             title += f" - referral {c.referral.name or ''} {c.referral.email or ''}".rstrip()
-        positive = c.disposition in (Disposition.meeting_requested, Disposition.interested)
+        return title
+
+    @staticmethod
+    def _task_priority(c: Classification) -> str:
+        return (
+            "high" if c.disposition in (Disposition.meeting_requested, Disposition.interested) else "normal"
+        )
+
+    def _create_task(self, c: Classification, rc: dict, contact, lead_domain, lead, assignment) -> None:
+        sla = int(self.outreach_settings.get("reply_sla_minutes") or DEFAULT_SLA_MINUTES)
+        title = self._task_title(c, contact, lead_domain, lead)
         portal_io.insert_ignoring_duplicates(
             self.portal,
             "tasks",
             {
                 "title": title[:300],
                 "due_at": (datetime.now(UTC) + timedelta(minutes=sla)).isoformat(),
-                "priority": "high" if positive else "normal",
+                "priority": self._task_priority(c),
                 "assignee_id": assignment.rep_id,
                 "company_id": (contact or {}).get("company_id"),
                 "contact_id": (contact or {}).get("id"),
@@ -422,7 +545,7 @@ class ReplyProcessor:
                 log.warning("could not fetch Smartlead categories: %s", exc)
         return self._categories.get(name.lower())
 
-    def _update_smartlead(self, c: Classification, facts: ReplyFacts, contact) -> None:
+    def _update_smartlead(self, c: Classification, facts: ReplyFacts, contact, lead_domain=None) -> None:
         if c.disposition in NO_PAUSE or self.smartlead is None:
             return
         campaign_id = facts.campaign_id or (contact or {}).get("smartlead_campaign_id")
@@ -444,12 +567,42 @@ class ReplyProcessor:
                 self.smartlead.unsubscribe_lead_globally(lead_id)
             elif c.disposition == Disposition.not_interested:
                 self.smartlead.unsubscribe_lead(campaign_id, lead_id)
+            if c.disposition in (Disposition.unsubscribe, Disposition.not_interested):
+                self._pause_colleagues(lead_domain, lead_id)
         except Exception:
             # Opt-outs must reach Smartlead, so fail the event and let the next sweep retry. For the
             # rest, Smartlead's stop-on-reply already paused the lead; the portal rows are what count.
             if c.disposition in (Disposition.unsubscribe, Disposition.not_interested):
                 raise
             log.warning("Smartlead update failed for lead %s", lead_id, exc_info=True)
+
+    def _pause_colleagues(self, lead_domain: str | None, lead_id) -> None:
+        """A no from one person stops the sequence for everyone else at that company too.
+
+        Smartlead's stop-on-reply only knows the replying lead; the colleague enrolled alongside
+        would keep getting follow-ups. Pausing (not unsubscribing) leaves the rep a way back.
+        """
+        if not lead_domain or lead_domain in FREEMAIL:
+            return
+        rows = self.portal.select(
+            "contacts", {"lead_domain": f"eq.{lead_domain}", "smartlead_lead_id": "not.is.null"}
+        )
+        for row in rows:
+            other, campaign = row.get("smartlead_lead_id"), row.get("smartlead_campaign_id")
+            if not other or not campaign or int(other) == int(lead_id):
+                continue
+            try:
+                self.smartlead.pause_lead(int(campaign), int(other))
+                log.info(
+                    "paused colleague %s at %s after a no from lead %s",
+                    row.get("email"),
+                    lead_domain,
+                    lead_id,
+                )
+            except Exception:
+                log.warning(
+                    "could not pause colleague %s at %s", row.get("email"), lead_domain, exc_info=True
+                )
 
     def _snooze_ooo(self, c: Classification, campaign_id, lead_id, category_id) -> None:
         """Out of office: keep the sequence, resuming at the same step once the person is back.

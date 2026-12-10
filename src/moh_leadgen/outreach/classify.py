@@ -113,6 +113,11 @@ def _unclear(summary: str) -> Classification:
     return Classification(disposition=Disposition.unclear, confidence="low", summary=summary)
 
 
+def unclear_classification(summary: str) -> Classification:
+    """A low-confidence 'unclear' result with `summary` explaining why (no model call was made)."""
+    return _unclear(summary)
+
+
 def build_user_message(
     reply_text: str, our_last_subject: str | None, our_last_body: str | None, lead_context: dict, today: date
 ) -> str:

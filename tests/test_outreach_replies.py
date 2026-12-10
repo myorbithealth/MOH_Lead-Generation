@@ -680,3 +680,94 @@ def test_add_suppression_upgrades_expiring_and_expired_rows():
     assert rows[1]["reason"] == "unsubscribe" and rows[1]["expires_at"] is None
     assert rows[2]["expires_at"] > datetime.now(UTC).isoformat()
     assert rows[3]["reason"] == "bounce" and rows[3]["expires_at"] is None
+
+
+# ---------------------------------------------------------------------- redacted replies (portal privacy rule)
+def _redacted_portal(**extra_contacts):
+    portal = _portal_for_reply(reply_text="[redacted]")
+    payload = portal.tables["webhook_events"][0]["payload"]
+    payload["reply_body"] = "[redacted]"
+    payload["preview_text"] = "[redacted]"
+    portal.tables["contacts"][0].update({"smartlead_lead_id": 555, "smartlead_campaign_id": 77})
+    return portal
+
+
+def _history(reply_html="<div>Yes please, send pricing.<br>On Mon, Grant wrote:<br>&gt; Hi Dana</div>"):
+    return {
+        "history": [
+            {"type": "SENT", "email_body": "<p>Hi Dana</p>", "time": "2026-11-27T09:00:00Z"},
+            {"type": "REPLY", "email_body": reply_html, "time": "2026-11-27T10:00:00Z"},
+        ]
+    }
+
+
+def test_redacted_reply_is_read_from_smartlead_history():
+    portal = _redacted_portal()
+    sl = FakeSmartlead(history=_history())
+    seen = []
+
+    def classifier(text, subject, body, ctx):
+        seen.append(text)
+        return Classification.model_validate(_answer(disposition="interested")), "fake"
+
+    stats = ReplyProcessor(portal, classifier=classifier, smartlead=sl).run()
+    assert stats["processed"] == 1 and stats["interested"] == 1
+    assert seen == ["Yes please, send pricing."]  # quoted lines stripped, HTML converted
+    assert ("history", 77, 555) in sl.calls
+    assert portal.tables["reply_classifications"][0]["disposition"] == "interested"
+
+
+def test_redacted_reply_without_history_is_unclear_without_a_model_call():
+    portal = _redacted_portal()
+    sl = FakeSmartlead(history={"history": [{"type": "SENT", "email_body": "x", "time": "t"}]})
+    called = []
+    stats = ReplyProcessor(portal, classifier=lambda *a: called.append(a), smartlead=sl).run()
+    assert stats["unclear"] == 1 and called == []
+    rc = portal.tables["reply_classifications"][0]
+    assert rc["disposition"] == "unclear" and rc["model"] == "none"
+    assert "redo-unclear" in rc["summary"]
+    assert portal.tables["tasks"] and "unclear" in portal.tables["tasks"][0]["title"]
+
+
+def test_redo_reclassifies_unclear_in_place_and_pauses_the_colleague():
+    portal = _redacted_portal()
+    portal.tables["contacts"].append(
+        {
+            "id": "c2",
+            "email": "rick@brandrx.com",
+            "lead_domain": "brandrx.com",
+            "smartlead_lead_id": 556,
+            "smartlead_campaign_id": 77,
+        }
+    )
+    # first pass: history empty -> unclear, task opened, event marked processed
+    sl = FakeSmartlead()
+    ReplyProcessor(portal, classifier=lambda *a: (_ for _ in ()).throw(AssertionError()), smartlead=sl).run()
+    rc_before = portal.tables["reply_classifications"][0]
+    assert rc_before["disposition"] == "unclear"
+    assert portal.tables["webhook_events"][0]["processed_at"]
+
+    # the reply is now in Smartlead's history and says no
+    sl = FakeSmartlead(history=_history("<p>Not for us, thanks.</p>"))
+    no = Classification.model_validate(_answer(disposition="not_interested", draft_reply=None))
+    stats = ReplyProcessor(portal, classifier=lambda *a: (no, "fake"), smartlead=sl).redo()
+    assert stats == {"events": 1, "processed": 1, "failed": 0, "not_interested": 1}
+
+    rows = portal.tables["reply_classifications"]
+    assert len(rows) == 1 and rows[0]["id"] == rc_before["id"]  # updated, not duplicated
+    assert rows[0]["disposition"] == "not_interested" and rows[0]["model"] == "fake"
+    assert portal.tables["tasks"][0]["title"].startswith("Reply (not interested)")
+    assert ("unsubscribe", 77, 555) in sl.calls  # the person who said no
+    assert ("pause", 77, 556) in sl.calls  # their colleague in the same campaign
+    assert any(s["domain"] == "brandrx.com" for s in portal.tables["suppressions"])
+
+
+def test_redo_with_event_ids_only_touches_those_events():
+    portal = _redacted_portal()
+    sl = FakeSmartlead(history=_history())
+    yes = Classification.model_validate(_answer(disposition="interested"))
+    stats = ReplyProcessor(portal, classifier=lambda *a: (yes, "fake"), smartlead=sl).redo(["ev1"])
+    assert (
+        stats["processed"] == 1 and portal.tables["reply_classifications"][0]["disposition"] == "interested"
+    )
+    assert ReplyProcessor(portal, smartlead=sl).redo(["nope"]) == {"events": 0, "processed": 0, "failed": 0}

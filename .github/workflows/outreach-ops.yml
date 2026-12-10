@@ -1,0 +1,74 @@
+name: Outreach ops
+
+# One-off outreach operations run with the repository secrets, so nobody needs the Smartlead key
+# on a laptop: check / pause / resume one lead, classify replies again, pull stats.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to run"
+        required: true
+        type: choice
+        options: [lead-status, lead-pause, lead-resume, reclassify-unclear, reclassify-event, classify, pull-stats]
+      campaign_id:
+        description: "Smartlead campaign id (lead-* actions)"
+        default: ""
+      lead_id:
+        description: "Smartlead lead id (lead-* actions; or give email)"
+        default: ""
+      email:
+        description: "Lead email (lead-* actions, instead of lead_id)"
+        default: ""
+      event_id:
+        description: "Portal webhook_events.id (reclassify-event)"
+        default: ""
+      limit:
+        description: "Most events for classify / reclassify-unclear"
+        default: "50"
+
+concurrency:
+  group: outreach-replies
+  cancel-in-progress: false
+
+jobs:
+  ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SUPABASE_URL: ${{ vars.SUPABASE_URL || 'https://zrrndxdnopvgspyhrsxh.supabase.co' }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      LEADGEN_PORTAL_PROXY_URL: ${{ secrets.LEADGEN_PORTAL_PROXY_URL }}
+      LEADGEN_PORTAL_TOKEN: ${{ secrets.LEADGEN_PORTAL_TOKEN }}
+      SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      SMARTLEAD_API_KEY: ${{ secrets.SMARTLEAD_API_KEY }}
+      LEADGEN_BOOKING_URL: ${{ vars.LEADGEN_BOOKING_URL }}
+      LEADGEN_DB: leads.db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[llm]"
+      - name: Run
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          CAMPAIGN_ID: ${{ github.event.inputs.campaign_id }}
+          LEAD_ID: ${{ github.event.inputs.lead_id }}
+          EMAIL: ${{ github.event.inputs.email }}
+          EVENT_ID: ${{ github.event.inputs.event_id }}
+          LIMIT: ${{ github.event.inputs.limit || '50' }}
+        run: |
+          set -euo pipefail
+          lead_args=(--campaign "$CAMPAIGN_ID")
+          if [ -n "$LEAD_ID" ]; then lead_args+=(--lead-id "$LEAD_ID"); fi
+          if [ -n "$EMAIL" ]; then lead_args+=(--email "$EMAIL"); fi
+          case "$ACTION" in
+            lead-status|lead-pause|lead-resume) leadgen outreach "$ACTION" "${lead_args[@]}" ;;
+            reclassify-unclear) leadgen outreach classify --redo-unclear --limit "$LIMIT" ;;
+            reclassify-event) leadgen outreach classify --event "$EVENT_ID" ;;
+            classify) leadgen outreach classify --limit "$LIMIT" ;;
+            pull-stats) leadgen outreach pull-stats ;;
+            *) echo "unknown action $ACTION"; exit 2 ;;
+          esac

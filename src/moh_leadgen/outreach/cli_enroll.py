@@ -160,6 +160,72 @@ def suppress_cmd(
     console.print(f"outreach suppress: {out}")
 
 
+# ------------------------------------------------------------------ one Smartlead lead
+def _lead_in_campaign(
+    client, campaign: int, lead_id: int | None, email: str | None
+) -> tuple[int, dict | None]:
+    """(Smartlead lead id, that lead's row in the campaign or None); resolves an email to its id."""
+    if lead_id is None:
+        if not email:
+            raise typer.BadParameter("give --lead-id or --email")
+        found = client.get_lead_by_email(email) or {}
+        if not found.get("id"):
+            raise typer.BadParameter(f"{email} is not a Smartlead lead")
+        lead_id = int(found["id"])
+    rows = [r for r in client.list_leads(campaign) if str((r.get("lead") or r).get("id")) == str(lead_id)]
+    return lead_id, (rows[0] if rows else None)
+
+
+def _lead_line(lead_id: int, row: dict | None) -> str:
+    if row is None:
+        return f"lead {lead_id}: not in this campaign"
+    lead = row.get("lead") or {}
+    return (
+        f"lead {lead_id} {lead.get('email')}: status={row.get('status')} "
+        f"added={str(row.get('created_at') or '')[:16]}"
+    )
+
+
+@outreach_app.command("lead-status")
+def lead_status_cmd(
+    campaign: int = typer.Option(..., help="Smartlead campaign id"),
+    lead_id: int | None = typer.Option(None, help="Smartlead lead id"),
+    email: str | None = typer.Option(None, help="Or the lead's email"),
+):
+    """Where one lead stands in a campaign (status, when added)."""
+    client = _smartlead(True)
+    lead_id, row = _lead_in_campaign(client, campaign, lead_id, email)
+    console.print(_lead_line(lead_id, row))
+
+
+@outreach_app.command("lead-pause")
+def lead_pause_cmd(
+    campaign: int = typer.Option(..., help="Smartlead campaign id"),
+    lead_id: int | None = typer.Option(None, help="Smartlead lead id"),
+    email: str | None = typer.Option(None, help="Or the lead's email"),
+):
+    """Pause one lead's sequence (reversible with lead-resume)."""
+    client = _smartlead(True)
+    lead_id, _ = _lead_in_campaign(client, campaign, lead_id, email)
+    client.pause_lead(campaign, lead_id)
+    _, row = _lead_in_campaign(client, campaign, lead_id, None)
+    console.print("paused -> " + _lead_line(lead_id, row))
+
+
+@outreach_app.command("lead-resume")
+def lead_resume_cmd(
+    campaign: int = typer.Option(..., help="Smartlead campaign id"),
+    lead_id: int | None = typer.Option(None, help="Smartlead lead id"),
+    email: str | None = typer.Option(None, help="Or the lead's email"),
+):
+    """Resume a paused lead now (Smartlead's own delay option does not delay step 1)."""
+    client = _smartlead(True)
+    lead_id, _ = _lead_in_campaign(client, campaign, lead_id, email)
+    client.resume_lead(campaign, lead_id)
+    _, row = _lead_in_campaign(client, campaign, lead_id, None)
+    console.print("resumed -> " + _lead_line(lead_id, row))
+
+
 # ------------------------------------------------------------------ human review (FDA-list leads)
 REVIEW_COLUMNS = (
     "domain",

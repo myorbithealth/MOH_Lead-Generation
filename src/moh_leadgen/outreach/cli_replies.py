@@ -30,8 +30,19 @@ def classify_cmd(
     ),
     subject: str | None = typer.Option(None, help="With --text: the subject of our last email"),
     body: str | None = typer.Option(None, help="With --text: the body of our last email"),
+    redo_unclear: bool = typer.Option(
+        False, "--redo-unclear", help="Classify again every reply whose stored disposition is 'unclear'"
+    ),
+    event: list[str] = typer.Option(
+        None, "--event", help="Classify this webhook event id again (repeatable)"
+    ),
 ):
-    """Classify unprocessed Smartlead replies in the portal (or one --text reply as a dry run)."""
+    """Classify unprocessed Smartlead replies in the portal (or one --text reply as a dry run).
+
+    Reply bodies reach the portal redacted; the classifier reads the words from Smartlead's
+    message history, so a reply classified 'unclear' before that lookup existed is redone with
+    --redo-unclear (or --event <id>).
+    """
     from ..config import settings
 
     if not settings.anthropic_key:
@@ -42,8 +53,12 @@ def classify_cmd(
         result, model = classify_reply_with_model(text, subject, body, {})
         console.print_json(json.dumps({"model": model, **result.model_dump(mode="json")}))
         return
-    from .process_replies import process_replies
+    from .process_replies import ReplyProcessor, process_replies
 
+    if redo_unclear or event:
+        stats = ReplyProcessor(_portal()).redo(list(event) if event else None, limit=limit)
+        console.print(f"outreach classify (redo): {stats}")
+        return
     stats = process_replies(_portal(), limit)
     console.print(stats)
 

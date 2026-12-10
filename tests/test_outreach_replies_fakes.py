@@ -113,8 +113,13 @@ class FakeAnthropic:
 
 
 class FakeSmartlead:
-    def __init__(self):
+    def __init__(self, history: dict | None = None):
         self.calls: list[tuple] = []
+        self.history = history if history is not None else {"history": []}
+
+    def message_history(self, campaign_id, lead_id, event_time_gt=None):
+        self.calls.append(("history", campaign_id, lead_id))
+        return self.history
 
     def fetch_categories(self):
         self.calls.append(("fetch_categories",))
