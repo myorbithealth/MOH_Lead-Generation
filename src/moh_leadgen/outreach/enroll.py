@@ -9,8 +9,9 @@ Order of writes, chosen so a crash at any point is safe to re-run:
 The gate rejects any lead with outreach.enrolled_at, so a lead is never added twice.
 
 Daily cap: `daily_cap` is the number of email sends per day enrolment may commit to. A named
-contact costs 4 sends (4 steps), a role mailbox 2. 300/day therefore enrols about 75 new contacts a
-day, which is what 300 sends/day sustains once every sequence is in flight.
+contact costs 4 sends (4 steps), a role mailbox 2. The default of 60/day (three mailboxes at 20)
+therefore enrols about 15 new contacts a weekday, which is what 60 sends/day sustains once every
+sequence is in flight; `leadgen daily` only enrols Mon-Fri, when Smartlead sends.
 """
 
 from __future__ import annotations
@@ -312,10 +313,12 @@ class EnrolResult:
     used_before: int
     enrolled: list[dict] = field(default_factory=list)
     skipped_cap: int = 0
+    skipped_inactive: int = 0
     smartlead_skipped: int = 0
     portal_errors: int = 0
     openers: Counter = field(default_factory=Counter)
     plan: Plan | None = None
+    inactive_campaigns: dict[str, str] = field(default_factory=dict)
 
     @property
     def sends_committed(self) -> int:
@@ -327,9 +330,36 @@ class EnrolResult:
         return (
             f"outreach enroll: {verb} {len(self.enrolled)} contacts at {leads} companies, "
             f"{self.sends_committed}/{self.budget} sends of today's budget ({self.used_before} used before), "
-            f"{self.skipped_cap} over cap, {self.smartlead_skipped} skipped by Smartlead, "
+            f"{self.skipped_cap} over cap, {self.skipped_inactive} in campaigns not sending "
+            f"{self.inactive_campaigns or ''}, {self.smartlead_skipped} skipped by Smartlead, "
             f"{self.portal_errors} portal errors, openers {dict(self.openers)}"
         )
+
+
+# Smartlead campaign statuses that do not send. A candidate whose campaign is in one of these
+# would use up today's budget, get enrolled_at set and never be retried, while nothing goes out.
+NOT_SENDING = {"DRAFTED", "PAUSED", "STOPPED", "COMPLETED"}
+
+
+def inactive_campaigns(client: Any | None, state: dict) -> dict[str, str]:
+    """{campaign key: Smartlead status} for the configured campaigns that are not sending.
+
+    One GET /campaigns/ per run. Unknown ids or a failed call leave a campaign as sending, so a
+    Smartlead hiccup never blocks enrolment on its own.
+    """
+    if client is None:
+        return {}
+    try:
+        statuses = {int(row["id"]): str(row.get("status") or "").upper() for row in client.list_campaigns()}
+    except Exception as exc:  # noqa: BLE001 - a listing failure must not stop the run
+        log.warning("could not read Smartlead campaign statuses: %s", exc)
+        return {}
+    out: dict[str, str] = {}
+    for key, entry in state.get("campaigns", {}).items():
+        status = statuses.get(int(entry["id"]))
+        if status in NOT_SENDING:
+            out[key] = status
+    return out
 
 
 def _campaign_key_of(lead: Lead) -> str:
@@ -390,9 +420,15 @@ def enroll(
     result.plan = plan
     variants = load_variants(sink)
     budget = result.budget
+    result.inactive_campaigns = inactive_campaigns(client, state)
+    if result.inactive_campaigns:
+        log.warning("campaigns not sending, their candidates are held back: %s", result.inactive_campaigns)
 
     items_by_key: dict[str, list[_Item]] = {}
     for cand in plan.candidates:
+        if cand.campaign_key in result.inactive_campaigns:
+            result.skipped_inactive += 1
+            continue
         campaign = CAMPAIGNS[cand.campaign_key]
         cost = campaign.step_count * len(cand.contacts)
         if cost > budget:

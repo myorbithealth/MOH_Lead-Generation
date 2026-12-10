@@ -534,22 +534,22 @@ def _daily_steps(
     def _people() -> object:
         _require(settings.hunter_key, "HUNTER_API_KEY not set")
         stats = people(
-            limit=150,
+            limit=settings.people_limit,
             source=None,
-            min_score=40,
+            min_score=settings.people_min_score,
             dry_run=False,
             verify=True,
-            max_credits=300,
+            max_credits=settings.people_max_credits,
             finder=False,
             min_finder_score=70,
         )
         found = people(
-            limit=100,
+            limit=settings.people_limit,
             source=None,
-            min_score=40,
+            min_score=settings.people_min_score,
             dry_run=False,
             verify=True,
-            max_credits=150,
+            max_credits=settings.people_max_credits // 2,
             finder=True,
             min_finder_score=70,
         )
@@ -575,6 +575,10 @@ def _daily_steps(
         from .outreach.personalize import default_client
 
         _require(do_enroll, "--no-enroll")
+        # Smartlead sends Mon-Fri only. Enrolling at the weekend would stack three days of step 1
+        # on Monday, so the daily cap is sized to one weekday of mailbox capacity and enrolment
+        # skips Sat/Sun; 5 x cap a week is the whole allowance.
+        _require(today.weekday() < 5, "weekdays only")
         result = run_enroll(
             _store(), _smartlead(), _sink(), daily_cap=daily_cap, anthropic_client=default_client()
         )

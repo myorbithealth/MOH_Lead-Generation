@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from datetime import date
 from urllib.parse import quote
 
 import httpx
@@ -41,23 +42,35 @@ class PublicWWWDiscovery(DiscoverySource):
         markers: dict[str, list[str] | str],
         source: LeadSource = "competitor_platform",
         transport: httpx.BaseTransport | None = None,
+        offset: int | None = None,
     ):
         """markers: {platform name: source snippets to search for}. One search per snippet.
 
+        The marker queue is rotated by `offset` (default: the day number), so a different marker
+        goes first each day. The competitor tool stops at its new-domain cap, and without the
+        rotation the markers at the end of the list would never be searched.
         `transport` exists so tests can inject httpx.MockTransport instead of hitting the paid API.
         """
         self.markers = markers
         self.source = source
         self.transport = transport
+        self.offset = offset
 
     def available(self) -> bool:
         return bool(settings.publicwww_key)
+
+    def _queue(self) -> list[tuple[str, str]]:
+        pairs = list(_marker_pairs(self.markers))
+        if not pairs:
+            return pairs
+        k = (date.today().toordinal() if self.offset is None else self.offset) % len(pairs)
+        return pairs[k:] + pairs[:k]
 
     def discover(self, limit: int | None = None) -> Iterator[Candidate]:
         seen: set[str] = set()
         count = 0
         with httpx.Client(timeout=120, follow_redirects=True, transport=self.transport) as client:
-            for platform, marker in _marker_pairs(self.markers):
+            for platform, marker in self._queue():
                 # quote everything: markers contain spaces and slashes (template asset paths)
                 phrase = quote(f'"{marker}"', safe="")
                 url = f"https://publicwww.com/websites/{phrase}/"

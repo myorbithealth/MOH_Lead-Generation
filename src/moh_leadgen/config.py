@@ -99,8 +99,13 @@ class Settings:
     # comma-separated Smartlead email account ids attached to every campaign
     smartlead_email_account_ids: str = field(default_factory=lambda: _env("SMARTLEAD_EMAIL_ACCOUNT_IDS"))
     outreach_min_score: int = field(default_factory=lambda: int(_env("LEADGEN_OUTREACH_MIN_SCORE", "50")))
-    # email sends per day that enrolment may commit to (a 4-step contact costs 4)
-    outreach_daily_cap: int = field(default_factory=lambda: int(_env("LEADGEN_OUTREACH_DAILY_CAP", "300")))
+    # email sends per day that enrolment may commit to (a 4-step contact costs 4). Default: the
+    # three mailboxes at 20 sends a day each; enrolment runs weekdays only, matching the schedule.
+    outreach_daily_cap: int = field(default_factory=lambda: int(_env("LEADGEN_OUTREACH_DAILY_CAP", "60")))
+    # Hunter people pass (daily): minimum lead score, leads per pass and credits per pass
+    people_min_score: int = field(default_factory=lambda: int(_env("LEADGEN_PEOPLE_MIN_SCORE", "30")))
+    people_limit: int = field(default_factory=lambda: int(_env("LEADGEN_PEOPLE_LIMIT", "250")))
+    people_max_credits: int = field(default_factory=lambda: int(_env("LEADGEN_PEOPLE_MAX_CREDITS", "300")))
     outreach_timezone: str = field(
         default_factory=lambda: _env("LEADGEN_OUTREACH_TIMEZONE", "America/New_York")
     )

@@ -659,6 +659,46 @@ def test_daily_cap_counts_sends_across_runs(store, tmp_path, settings_env):
     assert again.enrolled == [] and again.used_before == 4
 
 
+def test_candidates_in_campaigns_that_are_not_sending_are_held_back(store, tmp_path, settings_env):
+    """A DRAFTED or PAUSED campaign takes leads but sends nothing; enrolling there would spend
+    the day's budget and mark the company enrolled for good."""
+    fake, sink, state_path = _synced(tmp_path, settings_env)
+    state = json.loads(state_path.read_text())
+    med_spa = int(state["campaigns"]["med_spa_clinic"]["id"])
+    fake.campaigns[med_spa]["status"] = "DRAFTED"
+    fake.campaigns[int(state["campaigns"]["glp1_competitor"]["id"])]["status"] = "ACTIVE"
+    client = fake.client()
+    result = enroll_mod.enroll(
+        store, client, sink, daily_cap=300, rng=random.Random(1), now=NOW, state_path=state_path
+    )
+    assert result.inactive_campaigns == {"med_spa_clinic": "DRAFTED"}
+    assert result.skipped_inactive == 1 and len(result.enrolled) == 1
+    assert {row["campaign"] for row in result.enrolled} == {"glp1_competitor"}
+    held = next(c for c in result.plan.candidates if c.campaign_key == "med_spa_clinic")
+    assert store.get(held.lead.domain).outreach.enrolled_at is None  # retried once the campaign starts
+    assert "not sending {'med_spa_clinic': 'DRAFTED'}" in result.summary()
+
+    fake.campaigns[med_spa]["status"] = "ACTIVE"
+    again = enroll_mod.enroll(
+        store, fake.client(), sink, daily_cap=300, rng=random.Random(1), now=NOW, state_path=state_path
+    )
+    assert again.skipped_inactive == 0 and len(again.enrolled) == 1
+
+
+def test_template_opener_makes_no_platform_claim():
+    from moh_leadgen.outreach.personalize import _PLATFORM_CLAIMS, _valid_opener, template_opener
+
+    for facts in (
+        {"company": "Acme Health", "platform": "Healthie"},
+        {"company": "Acme Health", "legitscript": "certified"},
+        {"company": "Acme Health", "vertical": "GLP-1 clinics"},
+        {"company": "Acme Health"},
+    ):
+        text = template_opener(facts)
+        assert _PLATFORM_CLAIMS.search(text) is None, text
+        assert _valid_opener(text), text
+
+
 def test_dry_run_writes_nothing(store, tmp_path, settings_env):
     fake, sink, state_path = _synced(tmp_path, settings_env)
     before = len(fake.requests)

@@ -374,6 +374,21 @@ def test_dry_run_makes_no_calls(store):
     assert stats.domains == ["acme.com"] and stats.checked == 0
 
 
+def test_empty_domain_search_is_rechecked_sooner():
+    from datetime import UTC, datetime, timedelta
+
+    from moh_leadgen.enrich.people_pass import checked_recently
+    from moh_leadgen.models import Lead
+
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    forty_days_ago = (now - timedelta(days=40)).isoformat()
+    empty = Lead(domain="a.com", source_detail={"hunter": {"checked_at": forty_days_ago, "results": 0}})
+    found = Lead(domain="b.com", source_detail={"hunter": {"checked_at": forty_days_ago, "results": 2}})
+    assert not checked_recently(empty, now)  # free search, 30-day window
+    assert checked_recently(found, now)  # paid search, 90-day window
+    assert checked_recently(empty, now, days=90)
+
+
 def test_daily_includes_people_step_gated_on_key(monkeypatch, tmp_path):
     from datetime import date
 
@@ -403,4 +418,4 @@ def test_daily_includes_people_step_gated_on_key(monkeypatch, tmp_path):
         cli, "people", lambda **kw: calls.append(kw) or type("S", (), {"summary": lambda s: "ok"})()
     )
     rows = {n: s for n, s, _ in cli.run_steps([s for s in steps if s[0] == "people"])}
-    assert rows["people"] == "ok" and calls[0]["limit"] == 150
+    assert rows["people"] == "ok" and calls[0]["limit"] == 250 and calls[0]["min_score"] == 30

@@ -122,7 +122,9 @@ SOURCE_MARKERS: dict[str, list[str]] = {
     "WhiteLabel MD": ["intake_placement iframe", "api.whitelabelmd.com"],
     # Most Karpa tenants fulfil through RxAve, which is the better search key.
     "Karpa": ["karpahealth.com", "rxave.health"],
-    "Cuvo": ["Medstra Inc DBA Cuvo Health", "/images/products/tirzepatide-bottle.png"],
+    # The tirzepatide bottle image path was a generic storefront asset (false positives, see the
+    # runbook); the legal-name footer is the only marker unique to Cuvo tenants.
+    "Cuvo": ["Medstra Inc DBA Cuvo Health"],
     "Bask Health": ["analytics.bask.health", "data-basky"],
     "Healthie": ["secure.gethealthie.com"],
     "OpenLoop": ["openloophealth.com"],
@@ -189,7 +191,6 @@ COMPETITORS: dict[str, tuple[list[str], list[str]]] = {
         ["cuvo.co"],
         [
             '"Medstra Inc DBA Cuvo Health"',
-            '"/images/products/tirzepatide-bottle.png"',
             '"Cuvo Health" -site:cuvo.co',
         ],
     ),

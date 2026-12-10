@@ -138,9 +138,11 @@ def template_opener(facts: dict[str, str]) -> str:
         )
     bits = []
     if facts.get("platform"):
+        # Name the platform as a cost the reader knows, not as a claim about their stack: the
+        # platform guess is not always confirmed and _valid_opener rejects "runs on" wording.
         bits.append(
-            f"{company} runs on {facts['platform']}, so you already know what a platform fee, a consult "
-            "charge per medication and a cut of every order add up to each month."
+            f"If {company} works with {facts['platform']}, you already know what a platform fee, a consult "
+            "charge per medication and a per-order fee add up to each month."
         )
     elif facts.get("legitscript"):
         bits.append(

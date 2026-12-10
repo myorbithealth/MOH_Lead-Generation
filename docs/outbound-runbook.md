@@ -343,3 +343,53 @@ Every step-1 email is: greeting, a two or three sentence paragraph written by Cl
 - **Follow-up for the classifier.** An out-of-office that proposes times is a meeting request in
   disguise; treat `out_of_office` with non-empty `requested_times` as `meeting_requested`
   (route to a rep, draft a reply, pause rather than snooze-and-resume).
+
+## 2026-12-10 (evening): "max everything we pay for"
+
+Audit of the paid services against what the pipeline actually uses, from the ops `usage` run
+(Smartlead mailboxes and campaign analytics, Hunter `/v2/account`, the gate dry run) and a
+read of the code.
+
+- **Smartlead was at about 5% of capacity.** Three mailboxes at 20 sends a day each is 60 a
+  weekday, 300 a week. Actual: the 14 contacts loaded by hand on 11-27, about 4 sends a weekday,
+  and nothing new since because every scheduled run passes `--no-enroll`. After step 4 on 12-11
+  the mailboxes go idle. The gate dry run has 466 sendable named contacts at 321 companies
+  waiting (glp1 181, other 110, pharmacy_general 81, med_spa 58, trt 36).
+- **Cap and weekday rule.** The default `LEADGEN_OUTREACH_DAILY_CAP` is now 60 (was 300, which
+  would commit 75 contacts a day against 15 the mailboxes can carry) and the workflow always
+  passes `--daily-cap` (repo variable `LEADGEN_OUTREACH_DAILY_CAP`, else 60), because the portal
+  `app_settings.outreach.daily_cap` otherwise wins over the env. That portal value is 60 too now.
+  `leadgen daily` enrols Mon-Fri only: Smartlead sends Mon-Fri, and a weekend enrolment would
+  stack three days of step 1 on Monday. 15 named contacts a weekday, 60 sends a day at steady
+  state, the whole allowance.
+- **Campaigns that are not sending are held back.** `enroll()` reads campaign statuses once per
+  run; a candidate whose campaign is DRAFTED / PAUSED / STOPPED is skipped and left unenrolled
+  (`skipped_inactive` in the summary), so it is retried when the campaign is started. Today that
+  is trt_peptides, pharmacy_general (DRAFTED) and other (PAUSED): 227 contacts that will not
+  go out until someone reviews that copy and clicks START in Smartlead (or `outreach
+  sync-campaigns --start`). glp1_competitor and med_spa_clinic (239 contacts, ~16 weekdays at
+  15 a day) carry enrolment until then.
+- **Enrolment is still off.** The switch is the repo variable `LEADGEN_ENROLL=true`. Setting it
+  from this session was refused, so a human sets it (Settings > Secrets and variables > Actions >
+  Variables) or dispatches `Lead generation` with `enroll=true`. Nothing in this commit turns
+  sending on by itself.
+- **Hunter (Growth, 10,000 credits a month, resets 12-27)**: 1,105 used, 8,894 left, about 17
+  days to go, so about 500 a day is affordable against the 17 a day the people pass spent today.
+  The limit was never the budget but the pool: enriched leads with score >= 40, no person
+  email, not checked in 90 days. Now: min score 30 (`LEADGEN_PEOPLE_MIN_SCORE`), 250 leads a
+  pass (`LEADGEN_PEOPLE_LIMIT`), 300 credits for the Domain Search pass and 150 for the finder
+  (`LEADGEN_PEOPLE_MAX_CREDITS`), and a Domain Search that came back empty (free) is retried after
+  30 days instead of 90.
+- **PublicWWW is paid for and unused by the pipeline**: the Actions secret `PUBLICWWW_API_KEY`
+  is empty ("skip publicwww: not configured"). Add the token from publicwww.com/profile/api as
+  that secret; no code change needed. Meanwhile the marker queue now rotates by day so the
+  markers at the end of the list (WellSync, UpScript, Hydreight) get searched, and the generic
+  Cuvo image marker (false positives) is gone, leaving the "Medstra Inc DBA Cuvo Health" footer.
+- **Template opener** no longer says "{company} runs on {platform}" (a stack claim the opener
+  validator rejects, so every fallback opener for a platform lead was failing validation).
+- **Not changed, for the record.** Semrush: the account has no API units left, so wiring the key
+  into Actions buys nothing until it is topped up. Lovable credits: the usage endpoint returned
+  402 (plan). Cal.com and iClosed: no code calls them; SendBlue only texts booked meetings with
+  consent. Anthropic is pay-as-you-go, so there is nothing to "max"; the outreach path costs
+  about $0.01 per enrolled contact and $0.004 per reply classified, the enrich extraction is
+  the real spend (about 230 Sonnet calls a day).

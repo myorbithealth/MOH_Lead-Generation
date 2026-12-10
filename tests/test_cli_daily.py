@@ -74,6 +74,40 @@ def test_daily_steps_skip_without_keys(monkeypatch, tmp_path):
     assert all(status != "failed" for status in rows.values())
 
 
+def test_daily_enrols_on_weekdays_only(monkeypatch, tmp_path):
+    """Smartlead sends Mon-Fri; a weekend enrolment would stack three days of step 1 on Monday."""
+    _no_keys(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "smartlead_api_key", "k")
+
+    def steps_for(day):
+        return cli._daily_steps(
+            discover_limit=1,
+            enrich_limit=1,
+            retry_limit=1,
+            workers=1,
+            min_score=0,
+            daily_cap=None,
+            do_enroll=True,
+            do_classify=False,
+            today=day,
+        )
+
+    saturday = [s for s in steps_for(date(2026, 12, 12)) if s[0] == "outreach enroll"]
+    _name, status, detail = next(iter(cli.run_steps(saturday)))
+    assert status == "skipped" and "weekdays only" in str(detail)
+
+    called = []
+    monkeypatch.setattr("moh_leadgen.outreach.enroll.enroll", lambda *a, **k: called.append(k) or _Summary())
+    friday = [s for s in steps_for(date(2026, 12, 11)) if s[0] == "outreach enroll"]
+    _name, status, _detail = next(iter(cli.run_steps(friday)))
+    assert status == "ok" and called
+
+
+class _Summary:
+    def summary(self):
+        return "enrolled 0"
+
+
 def test_daily_exit_code_is_one_when_a_step_fails(monkeypatch, tmp_path):
     _no_keys(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "discover", lambda *a, **k: 0)

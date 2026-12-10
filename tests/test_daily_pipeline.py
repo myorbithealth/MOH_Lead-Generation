@@ -4,7 +4,7 @@ aliases, discovery-metadata fallback, multi-marker source search, and the Claude
 Everything runs against a temp SQLite file and small fakes; nothing touches the network.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from urllib.parse import unquote
 
 import httpx
@@ -354,24 +354,50 @@ def test_publicwww_searches_each_marker_and_dedupes(monkeypatch):
     pages = {
         '"larp-cdn.com"': "https://www.alpha-spa.com/\nhttps://beta-rx.com/page\n",
         '"rimo-health"': "https://beta-rx.com/\nhttps://gamma-glp.com/\n",
-        '"/images/products/tirzepatide-bottle.png"': "https://delta-trim.com/\n",
+        '"Medstra Inc DBA Cuvo Health"': "https://delta-trim.com/\n",
     }
     asked: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         raw = request.url.raw_path.decode()
-        assert "%2F" in raw or "tirzepatide" not in raw  # slashes in a marker stay inside the path segment
+        assert "%20" in raw or "Medstra" not in raw  # spaces in a marker stay inside the path segment
         phrase = unquote(raw.removeprefix("/websites/").split("/")[0].split("?")[0])
         asked.append(phrase)
         return httpx.Response(200, text=pages.get(phrase, ""))
 
-    markers = {"Rimo": ["larp-cdn.com", "rimo-health"], "Cuvo": ["/images/products/tirzepatide-bottle.png"]}
-    src = PublicWWWDiscovery(markers, transport=httpx.MockTransport(handler))
+    markers = {"Rimo": ["larp-cdn.com", "rimo-health"], "Cuvo": ["Medstra Inc DBA Cuvo Health"]}
+    src = PublicWWWDiscovery(markers, transport=httpx.MockTransport(handler), offset=0)
     cands = list(src.discover())
     assert asked == list(pages)
     assert [c.domain for c in cands] == ["alpha-spa.com", "beta-rx.com", "gamma-glp.com", "delta-trim.com"]
     assert cands[2].source_detail == {"platform": "Rimo", "marker": "rimo-health"}
     assert cands[3].source_detail["platform"] == "Cuvo"
+
+
+def test_publicwww_rotates_the_start_marker_by_day(monkeypatch):
+    """Every marker gets its turn at the front of the queue; the daily 100-new cap otherwise
+    starves the markers at the end of the list."""
+    monkeypatch.setattr("moh_leadgen.discovery.sourcesearch.settings.publicwww_key", "test-key")
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(unquote(request.url.raw_path.decode().removeprefix("/websites/").split("/")[0]))
+        return httpx.Response(200, text="")
+
+    markers = {"Rimo": ["a", "b"], "Cuvo": ["c"]}
+    list(PublicWWWDiscovery(markers, transport=httpx.MockTransport(handler), offset=1).discover())
+    assert asked == ['"b"', '"c"', '"a"']
+
+    class Day(date):
+        @classmethod
+        def today(cls):
+            return date(2026, 12, 13)  # toordinal() % 3 == 2
+
+    asked.clear()
+    monkeypatch.setattr("moh_leadgen.discovery.sourcesearch.date", Day)
+    list(PublicWWWDiscovery(markers, transport=httpx.MockTransport(handler)).discover())
+    k = date(2026, 12, 13).toordinal() % 3
+    assert asked == [f'"{m}"' for m in ("abc"[k:] + "abc"[:k])]
 
 
 # --------------------------------------------------------------------------- 7 + 9

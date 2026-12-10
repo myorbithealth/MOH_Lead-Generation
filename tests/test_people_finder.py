@@ -318,5 +318,5 @@ def test_daily_runs_domain_search_then_finder(monkeypatch, tmp_path):
     rows = {n: s for n, s, _ in cli.run_steps([s for s in steps if s[0] == "people"])}
     assert rows["people"] == "ok"
     assert [c["finder"] for c in calls] == [False, True]
-    assert calls[1]["limit"] == 100 and calls[1]["max_credits"] == 150
-    assert calls[0]["limit"] == 150
+    assert calls[1]["limit"] == 250 and calls[1]["max_credits"] == 150
+    assert calls[0]["limit"] == 250 and calls[0]["max_credits"] == 300

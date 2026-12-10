@@ -37,6 +37,8 @@ from .hunter import (
 log = logging.getLogger(__name__)
 
 RECHECK_DAYS = 90
+# A Domain Search that returned nobody cost nothing, so such a lead is looked at again sooner.
+RECHECK_EMPTY_DAYS = 30
 MAX_PEOPLE = 2
 MIN_CONFIDENCE = 60  # Hunter confidence (0-100) for a candidate without a decision-maker title
 SOURCE_URL = "hunter:domain-search"
@@ -65,10 +67,16 @@ def has_person_email(lead: Lead) -> bool:
     return any(_is_person_email(p.email, p.name, lead.domain, p.email_status) for p in lead.people)
 
 
-def checked_recently(lead: Lead, now: datetime, days: int = RECHECK_DAYS) -> bool:
-    raw = (lead.source_detail.get("hunter") or {}).get("checked_at")
+def checked_recently(lead: Lead, now: datetime, days: int | None = None) -> bool:
+    """True when the last Domain Search is too recent to repeat. `days` defaults to RECHECK_DAYS,
+    or RECHECK_EMPTY_DAYS when that search came back empty (it was free and the site may have
+    changed hands or added staff since)."""
+    entry = lead.source_detail.get("hunter") or {}
+    raw = entry.get("checked_at")
     if not raw:
         return False
+    if days is None:
+        days = RECHECK_EMPTY_DAYS if entry.get("results") == 0 else RECHECK_DAYS
     try:
         when = datetime.fromisoformat(str(raw))
     except ValueError:
