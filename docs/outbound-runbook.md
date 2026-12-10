@@ -331,3 +331,15 @@ Every step-1 email is: greeting, a two or three sentence paragraph written by Cl
   lead `5022294773`. Chance (Olive) is already at step 3; the opener for Gino is the same
   price-beat angle, so one send is enough.
 - **Lesson.** A one-shot scheduled task that needs secrets must run in Actions, not in the session.
+- **Outcome, 23:00 UTC.** The ops runner (push-triggered request files, approved by Shubh) did
+  both: Gino (Olive) is INPROGRESS again (step 1 goes in the next window), and Randy's reply was
+  recovered from Smartlead history and reclassified: `out_of_office`, high confidence, "out of the
+  office until Monday and suggests a chat on Tuesday or Wednesday of next week" (requested times
+  Tue/Wed 12-09/12-10). That is a live conversation, so: a reply draft from Grant's mailbox is in
+  the portal as `pending_approval` (proposes Thu/Fri or Monday, booking link, bring your
+  per-consult and per-order costs); the rep task is retitled and high priority; both VitalCore
+  contacts (Randy 5022294770, Rick 5022294768) are paused so no automated step 4 lands mid-thread.
+  Approve the draft in the portal; the hourly `send-approved` job sends it as a threaded reply.
+- **Follow-up for the classifier.** An out-of-office that proposes times is a meeting request in
+  disguise; treat `out_of_office` with non-empty `requested_times` as `meeting_requested`
+  (route to a rep, draft a reply, pause rather than snooze-and-resume).
