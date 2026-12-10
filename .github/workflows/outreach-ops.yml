@@ -14,7 +14,7 @@ on:
         description: "What to run"
         required: true
         type: choice
-        options: [lead-status, lead-pause, lead-resume, reclassify-unclear, reclassify-event, classify, pull-stats]
+        options: [lead-status, lead-pause, lead-resume, reclassify-unclear, reclassify-event, classify, pull-stats, usage]
       campaign_id:
         description: "Smartlead campaign id (lead-* actions)"
         default: ""
@@ -47,6 +47,7 @@ jobs:
       SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       SMARTLEAD_API_KEY: ${{ secrets.SMARTLEAD_API_KEY }}
+      HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
       LEADGEN_BOOKING_URL: ${{ vars.LEADGEN_BOOKING_URL }}
       LEADGEN_DB: leads.db
     steps:
@@ -58,6 +59,12 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: pip install -e ".[llm]"
+      - name: Restore lead store (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: leads.db
+          key: leads-db-${{ github.run_id }}
+          restore-keys: leads-db-
       - name: Run
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -70,6 +77,30 @@ jobs:
           LIMIT: ${{ github.event.inputs.limit || '50' }}
         run: |
           set -euo pipefail
+          usage_report() {  # what is paid for vs what is used: mailboxes, campaigns, Hunter, sendable backlog
+            echo "## smartlead mailboxes and campaigns"
+            python - <<'PY'
+          from moh_leadgen.outreach.smartlead import SmartleadClient
+          c = SmartleadClient()
+          accts = c.request("GET", "/email-accounts/", params={"offset": 0, "limit": 100})
+          rows = accts if isinstance(accts, list) else accts.get("data") or []
+          print(f"{len(rows)} mailbox(es) on the account")
+          for a in rows:
+              w = a.get("warmup_details") or {}
+              print(f"  {a.get('id')} {a.get('from_email')} limit/day={a.get('message_per_day')} sent_today={a.get('daily_sent_count')} "
+                    f"warmup={w.get('status')} rep={w.get('warmup_reputation')} smtp_ok={a.get('is_smtp_success')} type={a.get('type')}")
+          camps = c.request("GET", "/campaigns/")
+          for cp in (camps if isinstance(camps, list) else camps.get("data") or []):
+              cid = cp.get("id")
+              d = c.request("GET", f"/campaigns/{cid}/analytics")
+              print(f"  campaign {cid} {d.get('name')} {d.get('status')} sent={d.get('sent_count')} open={d.get('unique_open_count')} "
+                    f"reply={d.get('reply_count')} bounce={d.get('bounce_count')} leads={d.get('campaign_lead_stats')}")
+          PY
+            echo "## hunter account"
+            curl -s "https://api.hunter.io/v2/account?api_key=$HUNTER_API_KEY" | python -c "import json,sys; d=json.load(sys.stdin).get('data',{}); print({k:d.get(k) for k in ('plan_name','plan_level','reset_date','requests','calls')})" || true
+            echo "## sendable backlog (gate dry run)"
+            leadgen outreach plan --top 15 || true
+          }
           run_action() {  # action campaign_id lead_id email event_id limit
             local action="$1" campaign="$2" lead="$3" email="$4" event="$5" limit="${6:-50}"
             local lead_args=(--campaign "$campaign")
@@ -82,6 +113,7 @@ jobs:
               reclassify-event) leadgen outreach classify --event "$event" ;;
               classify) leadgen outreach classify --limit "$limit" ;;
               pull-stats) leadgen outreach pull-stats ;;
+              usage) usage_report ;;
               *) echo "unknown action $action"; echo "::endgroup::"; return 2 ;;
             esac
             echo "::endgroup::"
