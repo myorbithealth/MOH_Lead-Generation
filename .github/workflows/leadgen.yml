@@ -21,7 +21,7 @@ on:
         description: "Smartlead sends enrolment may commit to today (empty = repo variable LEADGEN_OUTREACH_DAILY_CAP, else 60 = 3 mailboxes x 20)"
         default: ""
       enroll:
-        description: "Enrol into Smartlead (true/false); empty follows the LEADGEN_ENROLL repo variable, as scheduled runs do"
+        description: "Enrol into Smartlead (true/false); empty follows the LEADGEN_ENROLL repo variable (unset = true), as scheduled runs do"
         default: ""
       classify:
         description: "Classify replies (true/false)"
@@ -97,8 +97,9 @@ jobs:
           # default, and the cap must match mailbox capacity (3 mailboxes x 20 sends a day).
           CAP="${{ github.event.inputs.daily_cap || vars.LEADGEN_OUTREACH_DAILY_CAP || '60' }}"
           ARGS+=(--daily-cap "$CAP")
-          # enrolment is off unless the run asks for it or the repo variable LEADGEN_ENROLL is "true"
-          [ "${{ github.event.inputs.enroll || vars.LEADGEN_ENROLL || 'false' }}" = "false" ] && ARGS+=(--no-enroll)
+          # Enrolment is on (approved 2026-12-10) unless the run or the repo variable LEADGEN_ENROLL
+          # says "false". Set the variable to false to stop new enrolments without a commit.
+          [ "${{ github.event.inputs.enroll || vars.LEADGEN_ENROLL || 'true' }}" = "false" ] && ARGS+=(--no-enroll)
           [ "${{ github.event.inputs.classify || 'true' }}" = "false" ] && ARGS+=(--no-classify)
           leadgen daily "${ARGS[@]}" 2>&1 | tee daily.log
           exit "${PIPESTATUS[0]}"
