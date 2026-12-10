@@ -252,11 +252,15 @@ class ReplyProcessor:
     def run(self, limit: int = 200) -> dict[str, int]:
         return self._sweep(portal_io.unprocessed_reply_events(self.portal, limit))
 
-    def redo(self, event_ids: list[str] | None = None, *, limit: int = 50) -> dict[str, int]:
-        """Classify again: the given events, or every event whose stored disposition is 'unclear'.
+    def redo(
+        self, event_ids: list[str] | None = None, *, limit: int = 50, only_missing_text: bool = True
+    ) -> dict[str, int]:
+        """Classify again: the given events, or the 'unclear' ones that never saw the reply's words.
 
-        Needed when the first pass saw only the redacted body (before the Smartlead history lookup
-        existed) or when the model was unavailable. The classification row is updated in place.
+        The portal stores reply bodies redacted, so a reply classified before Smartlead's message
+        history had it comes out 'unclear' with a summary that says so (or model 'none'). Those are
+        redone each sweep until the words are there; `only_missing_text=False` redoes every
+        'unclear' reply. The classification row is updated in place.
         """
         if event_ids:
             targets = list(event_ids)
@@ -264,6 +268,12 @@ class ReplyProcessor:
             rows = self.portal.select(
                 "reply_classifications", {"disposition": "eq.unclear"}, order="created_at.asc", limit=limit
             )
+            if only_missing_text:
+                rows = [
+                    r
+                    for r in rows
+                    if r.get("model") == "none" or "redact" in (r.get("summary") or "").lower()
+                ]
             targets = [row["webhook_event_id"] for row in rows if row.get("webhook_event_id")]
         events = [
             event
@@ -620,8 +630,17 @@ class ReplyProcessor:
 def process_replies(
     portal, limit: int = 200, *, classifier: Classifier | None = None, smartlead=None
 ) -> dict:
-    """Entry point for `leadgen daily` and `leadgen outreach classify`."""
+    """Entry point for `leadgen daily` and `leadgen outreach classify`.
+
+    New replies first; then the ones left 'unclear' for want of text are tried again, since
+    Smartlead's message history may have the reply by now.
+    """
     if classifier is None and not settings.anthropic_key:
         log.warning("ANTHROPIC_API_KEY not set; reply sweep skipped")
         return {"events": 0, "processed": 0, "failed": 0, "skipped_no_key": 1}
-    return ReplyProcessor(portal, classifier=classifier, smartlead=smartlead).run(limit)
+    processor = ReplyProcessor(portal, classifier=classifier, smartlead=smartlead)
+    stats = processor.run(limit)
+    redone = processor.redo(limit=20)
+    stats["redone"] = redone["processed"]
+    stats["redo_failed"] = redone["failed"]
+    return stats

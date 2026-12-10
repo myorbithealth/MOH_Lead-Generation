@@ -303,3 +303,31 @@ Every step-1 email is: greeting, a two or three sentence paragraph written by Cl
   fresh address sent within four minutes. Rule: save sequences first, add leads after; if a lead
   stays STARTED past one scheduler cycle, delete and re-add it.
 - The "other" campaign (4707759) is back on the standard sequence, PAUSED, with no leads.
+
+## 2026-12-10: first reply, a classifier gap, and operating without local secrets
+
+- **Sends so far.** Step 1 on 11-27 (13), step 2 on 11-30 (13), step 3 on 12-04 (12; Randy's
+  sequence stopped on his reply). Step 4 (7 days after step 3) is due 12-11. No bounces.
+- **First reply.** randy@vitalcore-health.com (Partner, VitalCore) replied on 12-04 18:53 UTC,
+  nine minutes after step 3. The portal classified it `unclear` ("the reply text was redacted"):
+  the portal stores reply bodies as `[redacted]` before storage (its no-health-data rule) and the
+  Python classifier read that placeholder. Fixed in `process_replies.py`: when the stored text is
+  redacted the processor fetches the lead's Smartlead message history and classifies the newest
+  reply (quoted lines stripped); with no reply in the history yet it records `unclear` with model
+  `none` and no model call. Every sweep (`leadgen daily`, `outreach classify`, the 6-hourly job)
+  now retries those text-less `unclear` rows (`ReplyProcessor.redo`, in place: same row, task
+  retitled). `outreach classify --redo-unclear` / `--event <id>` do it by hand. Randy's reply is
+  picked up by the next sweep (6-hourly at 00:00 UTC) once this commit is on the branch.
+- **A no stops the colleague too.** A `not_interested` or `unsubscribe` reply now pauses the
+  other enrolled contacts at that company in Smartlead (Rick at VitalCore, if Randy said no).
+- **Container rebuilt.** The cloud container was recycled over the weekend: `.env`, `.venv` and
+  the scratch SQLite store are gone, so this session cannot call Smartlead directly any more. The
+  Actions hold the secrets. New `Outreach ops` workflow (workflow_dispatch, Actions tab -> Run
+  workflow): `lead-status`, `lead-pause`, `lead-resume` (campaign id + lead id or email),
+  `reclassify-unclear`, `reclassify-event`, `classify`, `pull-stats`. The session's GitHub token
+  cannot dispatch workflows (403), so a human clicks Run workflow.
+- **Gino (Olive) is still paused.** The 12-01 one-shot resume fired into a container without
+  `.env`, so nothing ran. Resume him with `Outreach ops` -> `lead-resume`, campaign `4707751`,
+  lead `5022294773`. Chance (Olive) is already at step 3; the opener for Gino is the same
+  price-beat angle, so one send is enough.
+- **Lesson.** A one-shot scheduled task that needs secrets must run in Actions, not in the session.

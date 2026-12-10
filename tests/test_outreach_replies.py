@@ -762,6 +762,44 @@ def test_redo_reclassifies_unclear_in_place_and_pauses_the_colleague():
     assert any(s["domain"] == "brandrx.com" for s in portal.tables["suppressions"])
 
 
+def test_sweep_redoes_only_unclear_replies_that_lacked_text():
+    from moh_leadgen.outreach.process_replies import process_replies
+
+    portal = _redacted_portal()
+    portal.tables["reply_classifications"] = [
+        {
+            "id": "rc-genuine",
+            "webhook_event_id": "ev-genuine",
+            "disposition": "unclear",
+            "model": "claude-haiku-5-5",
+            "summary": "Two words, no context.",
+        }
+    ]
+    portal.tables["webhook_events"].append(
+        {
+            "id": "ev-genuine",
+            "provider": "smartlead",
+            "event_type": "EMAIL_REPLY",
+            "processed_at": "t",
+            "payload": {},
+        }
+    )
+    sl = FakeSmartlead(history=_history())
+    yes = Classification.model_validate(_answer(disposition="interested"))
+    calls = []
+
+    def classifier(*a):
+        calls.append(a)
+        return yes, "fake"
+
+    stats = process_replies(portal, classifier=classifier, smartlead=sl)
+    # ev1 (new, redacted -> recovered) classified once; the genuinely unclear one is left alone
+    assert stats["processed"] == 1 and stats["redone"] == 0 and len(calls) == 1
+    assert portal.tables["reply_classifications"][0]["disposition"] == "unclear"
+    # a second sweep: nothing new, and the recovered one is not redone either
+    assert process_replies(portal, classifier=classifier, smartlead=sl)["redone"] == 0 and len(calls) == 1
+
+
 def test_redo_with_event_ids_only_touches_those_events():
     portal = _redacted_portal()
     sl = FakeSmartlead(history=_history())
