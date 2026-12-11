@@ -809,3 +809,83 @@ def test_redo_with_event_ids_only_touches_those_events():
         stats["processed"] == 1 and portal.tables["reply_classifications"][0]["disposition"] == "interested"
     )
     assert ReplyProcessor(portal, smartlead=sl).redo(["nope"]) == {"events": 0, "processed": 0, "failed": 0}
+
+
+# ---------------------------------------------------------------------- hands-off mode: auto-approval
+AUTO_DRAFT = (
+    "Thanks Dana, glad it is useful. The simplest next step is a short call where I walk you "
+    "through pricing and onboarding. Pick any time that suits you here: {{booking_link}}"
+)
+
+
+def _run_auto(answer: dict, *, auto_reply=None):
+    portal = _portal_for_reply("Yes, send me times")
+    if auto_reply is not None:
+        portal.tables["app_settings"][0]["value"]["auto_reply"] = auto_reply
+    c = Classification.model_validate(answer)
+    ReplyProcessor(portal, classifier=lambda *a: (c, "fake"), smartlead=FakeSmartlead()).run()
+    drafts = [d for d in portal.tables["email_drafts"] if d.get("reply_classification_id")]
+    return portal, drafts
+
+
+def test_confident_interested_reply_is_auto_approved():
+    portal, [draft] = _run_auto(_answer(draft_reply=AUTO_DRAFT))
+    assert draft["status"] == "approved" and draft["auto_approved"] is True
+    assert "https://cal.com/" in draft["body"] and "{{booking_link}}" not in draft["body"]
+    [task] = portal.tables["tasks"]
+    assert task["title"].endswith(" - auto-replied with the booking link")
+    assert "BrandRx" in task["title"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "auto_reply"),
+    [
+        ({"confidence": "low"}, None),
+        ({"draft_reply": AUTO_DRAFT.replace("{{booking_link}}", "my calendar")}, None),
+        ({}, False),
+        ({"contains_phi": True}, None),
+        ({"disposition": "question_objection"}, None),
+    ],
+)
+def test_auto_approval_falls_back_to_pending_approval(overrides, auto_reply):
+    portal, [draft] = _run_auto(_answer(**{"draft_reply": AUTO_DRAFT, **overrides}), auto_reply=auto_reply)
+    assert draft["status"] == "pending_approval" and draft["auto_approved"] is False
+    assert not portal.tables["tasks"][0]["title"].endswith("auto-replied with the booking link")
+
+
+def test_out_of_office_with_proposed_times_goes_to_a_rep():
+    from moh_leadgen.outreach.process_replies import needs_rep
+
+    ooo = Classification.model_validate(
+        _answer(disposition="out_of_office", draft_reply=None, requested_times=["Tue 2pm", "Wed 10am"])
+    )
+    assert needs_rep(ooo)
+    assert not needs_rep(ooo.model_copy(update={"requested_times": []}))
+    portal = _portal_for_reply("Out until Monday, Tuesday or Wednesday works")
+    ReplyProcessor(
+        portal, classifier=lambda *a: (ooo, "fake"), smartlead=FakeSmartlead(), today=date(2026, 11, 27)
+    ).run()
+    [task] = portal.tables["tasks"]
+    assert task["title"].startswith("Reply (out of office, proposed times): BrandRx")
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        (AUTO_DRAFT, True),
+        (AUTO_DRAFT + " See https://myorbithealth.com too.", False),
+        (AUTO_DRAFT.replace("glad it is useful.", "great to hear!"), False),
+        (AUTO_DRAFT.replace("glad it is useful.", "glad — it is useful."), False),
+        ("Grab a slot: {{booking_link}}", False),
+        (AUTO_DRAFT.replace("glad it is useful.", "since your store runs on Healthie,"), False),
+        (AUTO_DRAFT.replace("glad it is useful.", "I wanted to follow up."), False),
+        (AUTO_DRAFT + " Or reply unsubscribe.", False),
+        (AUTO_DRAFT.replace("{{booking_link}}", "my calendar"), False),
+        ("", False),
+        (" ".join(["word"] * 181) + " {{booking_link}}", False),
+    ],
+)
+def test_valid_auto_reply(text, ok):
+    from moh_leadgen.outreach.process_replies import valid_auto_reply
+
+    assert valid_auto_reply(text) is ok

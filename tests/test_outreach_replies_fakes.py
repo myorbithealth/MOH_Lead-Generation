@@ -116,6 +116,13 @@ class FakeSmartlead:
     def __init__(self, history: dict | None = None):
         self.calls: list[tuple] = []
         self.history = history if history is not None else {"history": []}
+        self.forward_error: Exception | None = None
+
+    def forward_email(self, campaign_id, **kwargs):
+        self.calls.append(("forward", campaign_id, kwargs))
+        if self.forward_error is not None:
+            raise self.forward_error
+        return {"ok": True, "messageId": "fwd-1", "status": "success"}
 
     def message_history(self, campaign_id, lead_id, event_time_gt=None):
         self.calls.append(("history", campaign_id, lead_id))

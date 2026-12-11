@@ -393,3 +393,50 @@ read of the code.
   consent. Anthropic is pay-as-you-go, so there is nothing to "max"; the outreach path costs
   about $0.01 per enrolled contact and $0.004 per reply classified, the enrich extraction is
   the real spend (about 230 Sonnet calls a day).
+
+## 2026-12-11: hands-off mode
+
+The reply side now runs without anyone watching the portal. Every hour (minute 17) and every 6
+hours, `Outreach replies` does, in order:
+
+1. **Classify** (`leadgen outreach classify`, now on every run, not only the 6-hourly one). Each
+   new Smartlead reply is classified, routed and turned into a rep task as before. An
+   out-of-office that proposes times now counts as a meeting request in disguise: it goes to a rep
+   with a task titled "Reply (out of office, proposed times): ...".
+2. **Send approved drafts** (`leadgen outreach send-approved`): every `approved` reply draft,
+   auto-approved or approved by a rep, goes out in the lead's Smartlead thread from the persona
+   mailbox (Grant) that holds it.
+3. **Notify** (`leadgen outreach notify`): every reply_classifications row with `notified_at`
+   null is either silenced (not interested, unsubscribe, bounce, auto reply, plain out of office,
+   confident maybe later: no email) or forwarded with Smartlead's forward-email endpoint to the
+   inboxes in `app_settings.outreach.notify_to`. The forward carries a short summary (company,
+   segment, score, contact, what the classifier read) and what already happened, with the lead's
+   own message below it. Smartlead 4xx and replies with no Smartlead ids are logged and marked
+   notified (the rep task in the portal still stands); 5xx / 429 / network errors are retried
+   next hour.
+
+**Auto-reply policy.** A reply draft is approved without a rep (`email_drafts.status =
+'approved'`, `auto_approved = true`) only when all of these hold: auto-reply is on; the reply is
+`interested` or `meeting_requested` at high or medium confidence; the reply has no patient or
+health detail (`contains_phi` false); and the classifier's draft passes `valid_auto_reply`: it
+contains the `{{booking_link}}` placeholder and no other link, is 15 to 180 words, has no "!" or
+em dash, no platform claim, medical claim or AI tell (the same lists the cold-email opener linter
+uses), and does not mention unsubscribing. Everything else stays `pending_approval` for a rep.
+An auto-approved reply still opens a rep task, titled with " - auto-replied with the booking
+link", and the notification says the booking link went out and whether it was sent, queued or
+failed.
+
+**Turning auto-reply off.** Set `app_settings.outreach.auto_reply` to `false` in the portal (wins
+over the environment), or the environment variable `LEADGEN_AUTO_REPLY=false` when the portal
+setting is absent. Drafts already approved still go out on the next hourly send; set them back
+to `pending_approval` in the portal to stop them.
+
+**Who gets notified.** `app_settings.outreach.notify_to` (a list, or a comma-separated string;
+today shubh@ and partner@myorbithealth.com). When it is absent the repo variable
+`LEADGEN_NOTIFY_TO` (comma-separated) is used; with neither, notify logs a warning and sends
+nothing. `LEADGEN_PORTAL_URL` (default https://sales.myorbithealth.com) is the portal link in the
+notification.
+
+**Do not reply to a forwarded notification.** It was sent from the persona mailbox that holds the
+thread, so a reply to it reaches that mailbox, not the lead. Answer by approving the draft in the
+Sales Portal, or from the Smartlead master inbox as the persona.

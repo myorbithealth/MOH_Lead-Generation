@@ -14,6 +14,7 @@ On any failure the event keeps processed_at null and gets `error`, and the sweep
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -32,6 +33,7 @@ from .models import (
     Objection,
     RepAssignment,
 )
+from .personalize import _AI_TELLS, _BANNED, _PLATFORM_CLAIMS
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +45,15 @@ REPLY_DRAFT_DIRECTION = "outbound"
 NOT_INTERESTED_SUPPRESSION_DAYS = 180
 SNOOZE_DEFAULT_DAYS = {Disposition.maybe_later: 60, Disposition.out_of_office: 7}
 DEFAULT_SLA_MINUTES = 60
+
+# Hands-off mode: a reply draft that passes valid_auto_reply for a confident interested /
+# meeting_requested reply is approved without a rep, and the hourly send-approved sweep sends it.
+AUTO_REPLY_DISPOSITIONS = {Disposition.interested, Disposition.meeting_requested}
+AUTO_REPLY_CONFIDENCE = {"high", "medium"}
+AUTO_REPLY_MIN_WORDS = 15
+AUTO_REPLY_MAX_WORDS = 180
+AUTO_REPLIED_SUFFIX = " - auto-replied with the booking link"
+_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 
 # Smartlead lead categories by name (ids are fetched once per run: the docs disagree on defaults).
 SMARTLEAD_CATEGORY = {
@@ -195,10 +206,41 @@ def fill_placeholders(text: str, assignment: RepAssignment | None) -> str:
 
 
 def needs_rep(c: Classification) -> bool:
-    """A human looks at positives, questions, referrals, unclear replies and unsure maybe-laters."""
+    """A human looks at positives, questions, referrals, unclear replies and unsure maybe-laters.
+
+    An out-of-office that proposes times is a meeting request in disguise, so it goes to a rep too.
+    """
     if c.disposition in ACTIONABLE_DISPOSITIONS or c.disposition == Disposition.unclear:
         return True
+    if c.disposition == Disposition.out_of_office and c.requested_times:
+        return True
     return c.disposition == Disposition.maybe_later and c.confidence == "low"
+
+
+def disposition_words(c: Classification) -> str:
+    """The disposition as words for titles and subjects ('out of office, proposed times')."""
+    words = c.disposition.value.replace("_", " ")
+    if c.disposition == Disposition.out_of_office and c.requested_times:
+        words += ", proposed times"
+    return words
+
+
+def valid_auto_reply(text: str | None) -> bool:
+    """True when a classifier draft is safe to send without a rep looking at it.
+
+    The only link is the {{booking_link}} placeholder; 15-180 words; no '!' or em dash; none of the
+    platform claims, medical claims or AI tells the cold-email linter rejects; no unsubscribe talk.
+    """
+    text = (text or "").strip()
+    if not text or "{{booking_link}}" not in text:
+        return False
+    if not AUTO_REPLY_MIN_WORDS <= len(text.split()) <= AUTO_REPLY_MAX_WORDS:
+        return False
+    if "!" in text or "\u2014" in text or _URL_RE.search(text):
+        return False
+    if _PLATFORM_CLAIMS.search(text) or _BANNED.search(text) or _AI_TELLS.search(text):
+        return False
+    return "unsubscribe" not in text.lower()
 
 
 def _reply_subject(subject: str | None) -> str:
@@ -338,9 +380,10 @@ class ReplyProcessor:
         self._update_records(c, facts, contact, draft, lead_domain, lead, assignment)
         self._write_suppressions(c, facts, lead_domain)
         if assignment and assignment.rep_id:
-            self._create_task(c, rc, contact, lead_domain, lead, assignment)
+            auto_replied = False
             if c.draft_reply:
-                self._create_draft(c, rc, facts, contact, draft, lead_domain, assignment)
+                auto_replied = self._create_draft(c, rc, facts, contact, draft, lead_domain, assignment)
+            self._create_task(c, rc, contact, lead_domain, lead, assignment, auto_replied=auto_replied)
         self._update_smartlead(c, facts, contact, lead_domain)
         return c.disposition.value
 
@@ -425,6 +468,8 @@ class ReplyProcessor:
         title = self._task_title(c, contact, lead_domain, lead)
         if not needs_rep(c):
             title += " (handled automatically on re-classification)"
+        elif self._has_auto_approved_draft(existing["id"]):
+            title += AUTO_REPLIED_SUFFIX
         self.portal.patch(
             "tasks",
             {"source": f"eq.reply:{existing['id']}"},
@@ -490,7 +535,7 @@ class ReplyProcessor:
     @staticmethod
     def _task_title(c: Classification, contact, lead_domain, lead) -> str:
         company = (lead or {}).get("company_name") or lead_domain or (contact or {}).get("email") or "unknown"
-        title = f"Reply ({c.disposition.value.replace('_', ' ')}): {company}"
+        title = f"Reply ({disposition_words(c)}): {company}"
         if c.referral and (c.referral.name or c.referral.email):
             title += f" - referral {c.referral.name or ''} {c.referral.email or ''}".rstrip()
         return title
@@ -501,9 +546,14 @@ class ReplyProcessor:
             "high" if c.disposition in (Disposition.meeting_requested, Disposition.interested) else "normal"
         )
 
-    def _create_task(self, c: Classification, rc: dict, contact, lead_domain, lead, assignment) -> None:
+    def _create_task(
+        self, c: Classification, rc: dict, contact, lead_domain, lead, assignment, *, auto_replied=False
+    ) -> None:
         sla = int(self.outreach_settings.get("reply_sla_minutes") or DEFAULT_SLA_MINUTES)
         title = self._task_title(c, contact, lead_domain, lead)
+        if auto_replied:
+            # keep the suffix when the 300-char cut applies
+            title = title[: 300 - len(AUTO_REPLIED_SUFFIX)] + AUTO_REPLIED_SUFFIX
         portal_io.insert_ignoring_duplicates(
             self.portal,
             "tasks",
@@ -519,20 +569,46 @@ class ReplyProcessor:
             },
         )
 
-    def _create_draft(self, c, rc: dict, facts: ReplyFacts, contact, draft, lead_domain, assignment) -> None:
+    def _has_auto_approved_draft(self, rc_id) -> bool:
+        rows = self.portal.select("email_drafts", {"reply_classification_id": f"eq.{rc_id}"}, limit=1)
+        return bool(rows and rows[0].get("auto_approved"))
+
+    def _auto_approve(self, c: Classification, body: str | None) -> bool:
+        """Hands-off mode: send the classifier's booking-link reply without waiting for a rep."""
+        enabled = self.outreach_settings.get("auto_reply", settings.auto_reply)
+        if isinstance(enabled, str):  # a hand-edited setting may hold "false"
+            enabled = enabled.strip().lower() in {"true", "1", "yes", "on"}
+        return bool(
+            enabled
+            and c.disposition in AUTO_REPLY_DISPOSITIONS
+            and c.confidence in AUTO_REPLY_CONFIDENCE
+            and not c.contains_phi
+            and valid_auto_reply(body)
+        )
+
+    def _create_draft(self, c, rc: dict, facts: ReplyFacts, contact, draft, lead_domain, assignment) -> bool:
+        """Insert the reply draft once. Returns True when the (new or existing) draft is auto-approved."""
         rc_id = rc.get("id")
-        if rc_id and self.portal.select("email_drafts", {"reply_classification_id": f"eq.{rc_id}"}, limit=1):
-            return
+        if rc_id:
+            existing = self.portal.select("email_drafts", {"reply_classification_id": f"eq.{rc_id}"}, limit=1)
+            if existing:
+                return bool(existing[0].get("auto_approved"))
         to_email = facts.lead_email or (contact or {}).get("email")
         if not to_email:
-            return
+            return False
+        # Checked on the classifier's text, before placeholders are filled: the only link allowed
+        # is {{booking_link}}.
+        auto = self._auto_approve(c, c.draft_reply)
+        if auto:
+            log.info("reply classification %s: draft auto-approved (booking link reply)", rc_id)
         self.portal.insert(
             "email_drafts",
             {
                 "to_email": to_email,
                 "subject": _reply_subject(facts.subject or (draft or {}).get("subject")),
                 "body": fill_placeholders(c.draft_reply, assignment),
-                "status": "pending_approval",
+                "status": "approved" if auto else "pending_approval",
+                "auto_approved": auto,
                 "approver_id": assignment.rep_id,
                 "contact_id": (contact or {}).get("id"),
                 "lead_domain": lead_domain,
@@ -543,6 +619,7 @@ class ReplyProcessor:
                 "reply_classification_id": rc_id,
             },
         )
+        return auto
 
     # -- Smartlead
     def _category_id(self, name: str):

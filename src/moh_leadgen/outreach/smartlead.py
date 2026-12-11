@@ -451,6 +451,54 @@ class SmartleadClient:
         body = {"email_stats_id": email_stats_id, "email_body": email_body, **extra}
         return self.request("POST", f"/campaigns/{campaign_id}/reply-email-thread", json=body)
 
+    def forward_email(
+        self,
+        campaign_id: int,
+        *,
+        message_id: str,
+        stats_id: str,
+        to_emails: list[str] | str,
+        subject: str | None = None,
+        body_html: str | None = None,
+        cc_emails: list[str] | str | None = None,
+        bcc_emails: list[str] | str | None = None,
+    ) -> dict:
+        """POST /campaigns/{id}/forward-email: forward one message of a lead's thread.
+
+        Body fields (the reference page):
+          * message_id (str, required): the message to forward (the lead's reply).
+          * stats_id (str, required): the email stats id of the thread.
+          * to_emails (str, required): comma-separated recipients ("a@x.com,b@y.com").
+          * forward_email_subject (str, optional): else the campaign subject is used.
+          * forward_email_body (str, optional): HTML or plain text placed above the
+            auto-generated forwarded message chain.
+          * cc_emails, bcc_emails (str, optional): comma-separated.
+
+        200 -> {"ok": true, "messageId": "...", "status": "success"}. The forward goes out through
+        the Smartlead mailbox that holds the thread, with the lead's message below the body.
+        """
+
+        def joined(value: list[str] | str | None) -> str | None:
+            if value is None:
+                return None
+            if isinstance(value, str):
+                return value
+            return ",".join(v.strip() for v in value if v and v.strip())
+
+        body: dict[str, Any] = {
+            "message_id": str(message_id),
+            "stats_id": str(stats_id),
+            "to_emails": joined(to_emails),
+        }
+        optional = {
+            "forward_email_subject": subject,
+            "forward_email_body": body_html,
+            "cc_emails": joined(cc_emails),
+            "bcc_emails": joined(bcc_emails),
+        }
+        body.update({k: v for k, v in optional.items() if v})
+        return self.request("POST", f"/campaigns/{campaign_id}/forward-email", json=body)
+
     # ------------------------------------------------------------------ stats
     def campaign_statistics(
         self, campaign_id: int, offset: int = 0, limit: int = 100, **filters: Any

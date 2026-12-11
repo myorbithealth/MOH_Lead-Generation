@@ -160,3 +160,19 @@ def send_approved_cmd(
     console.print(stats)
     if dry_run:
         console.print("(dry run, nothing sent or written)")
+
+
+@outreach_app.command("notify")
+def notify_cmd(
+    limit: int = typer.Option(100, help="Most reply classifications to notify about this run"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show what would be forwarded; send and write nothing"
+    ),
+):
+    """Forward replies that need a human to the notify_to inboxes (Smartlead forward-email)."""
+    from .notify import notify_replies
+
+    stats = notify_replies(_portal(), limit=limit, dry_run=dry_run)
+    console.print(stats)
+    if dry_run:
+        console.print("(dry run, nothing sent or written)")

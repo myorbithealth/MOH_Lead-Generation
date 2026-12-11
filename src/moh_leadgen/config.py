@@ -118,6 +118,16 @@ class Settings:
         default_factory=lambda: _env("LEADGEN_PERSONALIZE_MODEL", "claude-sonnet-5-5")
     )
 
+    # Hands-off reply flow. notify_to: comma-separated inboxes that get a Smartlead forward of every
+    # reply needing a human (fallback when app_settings.outreach.notify_to is unset); auto_reply:
+    # approve safe booking-link replies without a rep (fallback for app_settings.outreach.auto_reply);
+    # portal_url: the Sales Portal link in those notifications.
+    notify_to: str = field(default_factory=lambda: _env("LEADGEN_NOTIFY_TO"))
+    auto_reply: bool = field(default_factory=lambda: _env("LEADGEN_AUTO_REPLY", "true").lower() == "true")
+    portal_url: str = field(
+        default_factory=lambda: _env("LEADGEN_PORTAL_URL", "https://sales.myorbithealth.com")
+    )
+
     # Warm texting channel (SendBlue iMessage/SMS): consent-gated reminders and replies, never cold.
     sendblue_api_key_id: str = field(default_factory=lambda: _env("SENDBLUE_API_KEY_ID"))
     sendblue_api_secret: str = field(default_factory=lambda: _env("SENDBLUE_API_SECRET_KEY"))

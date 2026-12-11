@@ -1,13 +1,20 @@
 name: Outreach replies
 
-# Every 6 hours and on demand: classify new Smartlead replies stored by the Edge Function in the
-# portal's webhook_events, then pull Smartlead stats into email_drafts and variant counters.
-# Classification needs only the portal. pull-stats matches Smartlead rows to leads through the
-# local store, so the latest leads.db is restored read-only (never saved back: the daily workflow
-# owns it). Campaign ids come from app_settings 'outreach'. Each step runs only when its secrets
-# are set. The hourly schedule (minute 17) runs only the sending steps: reply drafts reps approved
-# in the portal (sent through Smartlead), then the SendBlue booking reminders and inbound texts
-# (see docs/outbound-sendblue.md); the 6-hourly one runs everything.
+# Hands-off reply flow. Every hour (minute 17) and every 6 hours:
+#   1. classify new Smartlead replies stored by the Edge Function in the portal's webhook_events;
+#      a confident interested / meeting_requested reply whose draft passes the auto-reply checks is
+#      approved on the spot (app_settings.outreach.auto_reply, LEADGEN_AUTO_REPLY), the rest wait
+#      for a rep as pending_approval;
+#   2. send approved reply drafts (auto-approved and rep-approved) through Smartlead, in the lead's
+#      existing thread, from the persona mailbox that holds it;
+#   3. forward every reply that needs a human (and every auto-replied one, for the record) to the
+#      inboxes in app_settings.outreach.notify_to with Smartlead's forward-email; the rest are
+#      marked notified silently. Never answer a forwarded notification directly.
+# Then the SendBlue booking reminders and inbound texts (see docs/outbound-sendblue.md). The
+# 6-hourly run also pulls Smartlead stats into email_drafts and variant counters; pull-stats
+# matches Smartlead rows to leads through the local store, so the latest leads.db is restored
+# read-only (never saved back: the daily workflow owns it). Campaign ids come from app_settings
+# 'outreach'. Each step runs only when its secrets are set.
 on:
   schedule:
     - cron: "0 */6 * * *"
@@ -43,6 +50,8 @@ jobs:
       SENDBLUE_API_KEY_ID: ${{ secrets.SENDBLUE_API_KEY_ID }}
       SENDBLUE_API_SECRET_KEY: ${{ secrets.SENDBLUE_API_SECRET_KEY }}
       SENDBLUE_FROM_NUMBER: ${{ vars.SENDBLUE_FROM_NUMBER }}
+      LEADGEN_NOTIFY_TO: ${{ vars.LEADGEN_NOTIFY_TO }}
+      LEADGEN_PORTAL_URL: ${{ vars.LEADGEN_PORTAL_URL || 'https://sales.myorbithealth.com' }}
       HOURLY_ONLY: ${{ github.event.schedule == '17 * * * *' }}
     steps:
       - uses: actions/checkout@v4
@@ -59,14 +68,17 @@ jobs:
           key: leads-db-${{ github.run_id }}
           restore-keys: leads-db-
       - name: Classify replies
-        if: env.HOURLY_ONLY != 'true' && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.ANTHROPIC_API_KEY != ''
+        if: env.SUPABASE_SERVICE_ROLE_KEY != '' && env.ANTHROPIC_API_KEY != ''
         run: leadgen outreach classify --limit "${{ github.event.inputs.limit || '500' }}"
-      - name: Pull Smartlead stats
-        if: always() && env.HOURLY_ONLY != 'true' && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.SMARTLEAD_API_KEY != ''
-        run: leadgen outreach pull-stats
       - name: Send approved reply drafts (Smartlead)
         if: always() && (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.SMARTLEAD_API_KEY != ''
         run: leadgen outreach send-approved --limit 100
+      - name: Notify inbox (Smartlead forward)
+        if: always() && (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.SMARTLEAD_API_KEY != ''
+        run: leadgen outreach notify --limit 100
+      - name: Pull Smartlead stats
+        if: always() && env.HOURLY_ONLY != 'true' && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.SMARTLEAD_API_KEY != ''
+        run: leadgen outreach pull-stats
       - name: Inbound texts (SendBlue)
         if: always() && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.SENDBLUE_API_KEY_ID != ''
         run: leadgen outreach text inbound --limit 200
