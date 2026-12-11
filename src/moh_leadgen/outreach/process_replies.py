@@ -53,7 +53,15 @@ AUTO_REPLY_CONFIDENCE = {"high", "medium"}
 AUTO_REPLY_MIN_WORDS = 15
 AUTO_REPLY_MAX_WORDS = 180
 AUTO_REPLIED_SUFFIX = " - auto-replied with the booking link"
-_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+# Anything that reads as a link: a scheme, "www.", a bare domain on a common TLD, or any
+# dotted host followed by a path (evil.example/x). Checked with {{booking_link}} removed.
+_URL_RE = re.compile(
+    r"(?:\b(?:https?|ftp)://|\bmailto:|\btel:|\bwww\."
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|ai|co|health|us|app|me|ly|care|md|clinic"
+    r"|dev|info|biz|uk|ca)\b"
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/)",
+    re.IGNORECASE,
+)
 
 # Smartlead lead categories by name (ids are fetched once per run: the docs disagree on defaults).
 SMARTLEAD_CATEGORY = {
@@ -236,7 +244,7 @@ def valid_auto_reply(text: str | None) -> bool:
         return False
     if not AUTO_REPLY_MIN_WORDS <= len(text.split()) <= AUTO_REPLY_MAX_WORDS:
         return False
-    if "!" in text or "\u2014" in text or _URL_RE.search(text):
+    if "!" in text or "\u2014" in text or _URL_RE.search(text.replace("{{booking_link}}", " ")):
         return False
     if _PLATFORM_CLAIMS.search(text) or _BANNED.search(text) or _AI_TELLS.search(text):
         return False
@@ -463,8 +471,11 @@ class ReplyProcessor:
 
     def _replace_classification(self, existing: dict, row: dict, c, contact, lead_domain, lead) -> dict:
         """Update the stored classification in place (redo) and retitle the rep task it opened."""
-        self.portal.patch("reply_classifications", {"id": f"eq.{existing['id']}"}, row)
-        rc = {**existing, **row}
+        # notified_at cleared: the re-classified reply is notified again with the new outcome
+        self.portal.patch(
+            "reply_classifications", {"id": f"eq.{existing['id']}"}, {**row, "notified_at": None}
+        )
+        rc = {**existing, **row, "notified_at": None}
         title = self._task_title(c, contact, lead_domain, lead)
         if not needs_rep(c):
             title += " (handled automatically on re-classification)"

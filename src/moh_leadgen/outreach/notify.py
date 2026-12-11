@@ -13,17 +13,23 @@ reply_classifications row with notified_at null is either
 The forward goes out from the persona mailbox that holds the thread, so replying to the
 notification would reach that mailbox, not the lead; the body says so.
 
+A row is claimed (notified_at set) before the forward goes out, so two overlapping runs never
+forward it twice; a retryable Smartlead error (5xx, 429, network) clears the claim again.
+
 Outcomes per row: sent / silenced / unroutable (no Smartlead ids anywhere) / failed (Smartlead
-4xx) all set notified_at; retry (5xx, 429, network) leaves it null for the next run. Reply bodies
-are never logged.
+4xx) / expired (still unnotified after EXPIRE_DAYS) all leave notified_at set; retry leaves it
+null for the next run: Smartlead was unavailable, the classify sweep has not finished the reply's
+webhook event, or an auto-approved reply is still queued (the notification waits for the real
+send outcome). skipped means another run claimed the row first. Reply bodies are never logged.
 """
 
 from __future__ import annotations
 
 import html
 import logging
+import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..config import settings
@@ -42,6 +48,13 @@ from .smartlead import SmartleadError
 log = logging.getLogger(__name__)
 
 MASTER_INBOX_URL = "https://app.smartlead.ai/app/master-inbox"
+AUTO_REPLY_FAILED_SUFFIX = " - auto-reply FAILED, needs you"
+SUBJECT_MAX = 200
+EXPIRE_DAYS = 14
+PHI_NOTICE = (
+    "<b>Contains patient or health detail:</b> handle per policy; the classifier summary is withheld."
+)
+_SUBJECT_JUNK_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
 
 
 def _int(value: Any) -> int | None:
@@ -70,6 +83,25 @@ def _esc(value: Any) -> str:
 
 def _retryable(exc: SmartleadError) -> bool:
     return exc.status is None or exc.status == 429 or exc.status >= 500
+
+
+def _one_line(value: Any) -> str:
+    """Control characters and runs of whitespace collapsed to single spaces (for a subject)."""
+    return _SUBJECT_JUNK_RE.sub(" ", "" if value is None else str(value)).strip()
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _draft_sent(draft: dict | None) -> bool:
+    return bool(draft) and (draft.get("status") == "sent" or bool(draft.get("sent_at")))
 
 
 def payload_ids(payload: dict) -> tuple[str | None, str | None]:
@@ -119,9 +151,14 @@ class ReplyNotifier:
 
     # ------------------------------------------------------------------ the sweep
     def pending(self, limit: int) -> list[dict]:
+        # newest first: a backlog of rows that keep failing cannot starve new replies
         return self.portal.select(
-            "reply_classifications", {"notified_at": "is.null"}, order="created_at.asc", limit=limit
+            "reply_classifications", {"notified_at": "is.null"}, order="created_at.desc", limit=limit
         )
+
+    def _expired(self, row: dict) -> bool:
+        created = _parse_time(row.get("created_at"))
+        return created is not None and created < self.now() - timedelta(days=EXPIRE_DAYS)
 
     def run(self, limit: int = 100) -> dict:
         recipients = self.recipients
@@ -135,11 +172,21 @@ class ReplyNotifier:
             "unroutable": 0,
             "failed": 0,
             "retry": 0,
+            "expired": 0,
         }
         if self.dry_run:
             stats["would_send"] = []
         for row in self.pending(limit):
             stats["pending"] += 1
+            if self._expired(row):
+                log.warning(
+                    "reply classification %s still unnotified after %d days; marked without forwarding",
+                    row.get("id"),
+                    EXPIRE_DAYS,
+                )
+                self._mark(row["id"])
+                stats["expired"] += 1
+                continue
             try:
                 outcome, subject = self.notify_one(row, recipients)
             except Exception:
@@ -153,16 +200,26 @@ class ReplyNotifier:
 
     def notify_one(self, row: dict, recipients: list[str]) -> tuple[str, str | None]:
         rc_id = row["id"]
+        event = self._event(row.get("webhook_event_id"))
+        if event is not None and not event.get("processed_at"):
+            log.info("reply classification %s: webhook event not processed yet, will retry", rc_id)
+            return "retry", None
         c = classification_from_row(row)
         draft = self._draft(rc_id)
         auto = bool((draft or {}).get("auto_approved"))
         if not (needs_rep(c) or auto):
             self._mark(rc_id)
             return "silenced", None
+        if auto and not _draft_sent(draft) and (draft or {}).get("status") == "approved":
+            # queued: send-approved runs first in the same job, so Smartlead was down; tell the
+            # team the real outcome next hour instead of "auto-replied" for a reply not yet sent
+            log.info("reply classification %s: auto-approved reply not sent yet, will retry", rc_id)
+            return "retry", None
 
         contact = portal_io.get_contact(self.portal, row["contact_id"]) if row.get("contact_id") else None
         lead = portal_io.get_lead(self.portal, row["lead_domain"]) if row.get("lead_domain") else None
-        payload = self._payload(row.get("webhook_event_id"))
+        payload = (event or {}).get("payload")
+        payload = payload if isinstance(payload, dict) else {}
         facts = extract_reply(payload)
         contact_ = contact or {}
         campaign_id = facts.campaign_id or _int(contact_.get("smartlead_campaign_id"))
@@ -190,11 +247,15 @@ class ReplyNotifier:
             self._mark(rc_id)
             return "unroutable", None
 
-        subject = self.subject(c, row, lead, auto)
+        subject = self.subject(c, row, lead, draft)
         body = self.body(c, row, contact, lead, draft)
         if self.dry_run:
             log.info("dry run: would forward reply classification %s to %d inbox(es)", rc_id, len(recipients))
             return "would_send", subject
+        # claim the row before sending, so an overlapping run cannot forward it a second time
+        if not self._mark(rc_id):
+            log.info("reply classification %s: already claimed by another run", rc_id)
+            return "skipped", None
         try:
             self.smartlead.forward_email(
                 int(campaign_id),
@@ -207,11 +268,18 @@ class ReplyNotifier:
         except SmartleadError as exc:
             if _retryable(exc):
                 log.warning("reply classification %s: Smartlead unavailable, will retry: %s", rc_id, exc)
+                self._unmark(rc_id)
                 return "retry", None
             log.error("reply classification %s: Smartlead refused the forward: %s", rc_id, exc)
-            self._mark(rc_id)
             return "failed", None
-        self._mark(rc_id)
+        except Exception as exc:  # noqa: BLE001 - unknown whether it went out: keep the claim
+            log.error(
+                "reply classification %s: forward failed (%s); left marked notified, the rep task "
+                "in the portal still stands",
+                rc_id,
+                type(exc).__name__,
+            )
+            return "failed", None
         log.info("reply classification %s forwarded to %d inbox(es)", rc_id, len(recipients))
         return "sent", subject
 
@@ -226,12 +294,10 @@ class ReplyNotifier:
             )
         )
 
-    def _payload(self, event_id) -> dict:
+    def _event(self, event_id) -> dict | None:
         if not event_id:
-            return {}
-        event = portal_io.first(self.portal.select("webhook_events", {"id": f"eq.{event_id}"}, limit=1))
-        payload = (event or {}).get("payload")
-        return payload if isinstance(payload, dict) else {}
+            return None
+        return portal_io.first(self.portal.select("webhook_events", {"id": f"eq.{event_id}"}, limit=1))
 
     def _latest_inbound(self, campaign_id: int, lead_id: int) -> dict | None:
         if self.smartlead is None:
@@ -244,21 +310,47 @@ class ReplyNotifier:
             log.warning("message history for lead %s unavailable: %s", lead_id, exc)
             return None
 
-    def _mark(self, rc_id) -> None:
+    def _mark(self, rc_id) -> bool:
+        """Set notified_at if still null. False when another run got there first."""
         if self.dry_run:
-            return
-        self.portal.patch(
-            "reply_classifications",
-            {"id": f"eq.{rc_id}", "notified_at": "is.null"},
-            {"notified_at": self.now().isoformat()},
+            return True
+        return bool(
+            self.portal.patch(
+                "reply_classifications",
+                {"id": f"eq.{rc_id}", "notified_at": "is.null"},
+                {"notified_at": self.now().isoformat()},
+            )
         )
+
+    def _unmark(self, rc_id) -> None:
+        """Release a claim after a retryable failure. If that fails too, the row stays marked:
+        a lost notification beats a duplicate one, and the rep task in the portal still stands."""
+        try:
+            self.portal.patch("reply_classifications", {"id": f"eq.{rc_id}"}, {"notified_at": None})
+        except Exception as exc:  # noqa: BLE001
+            log.error(
+                "reply classification %s: could not clear notified_at after a failed forward (%s); "
+                "it will not be retried",
+                rc_id,
+                type(exc).__name__,
+            )
 
     # ------------------------------------------------------------------ the email
     @staticmethod
-    def subject(c, row: dict, lead: dict | None, auto: bool) -> str:
-        company = (lead or {}).get("company_name") or row.get("lead_domain") or "unknown company"
+    def subject(c, row: dict, lead: dict | None, draft: dict | None = None) -> str:
+        company = (
+            _one_line((lead or {}).get("company_name"))
+            or _one_line(row.get("lead_domain"))
+            or "unknown company"
+        )
         subject = f"Lead replied ({disposition_words(c)}): {company}"
-        return subject + AUTO_REPLIED_SUFFIX if auto else subject
+        suffix = ""
+        if (draft or {}).get("auto_approved"):
+            if _draft_sent(draft):
+                suffix = AUTO_REPLIED_SUFFIX
+            elif draft.get("status") == "send_failed":
+                suffix = AUTO_REPLY_FAILED_SUFFIX
+        return subject[: SUBJECT_MAX - len(suffix)] + suffix
 
     def body(self, c, row: dict, contact: dict | None, lead: dict | None, draft: dict | None) -> str:
         lead, contact = lead or {}, contact or {}
@@ -281,7 +373,10 @@ class ReplyNotifier:
         line("Email", contact.get("email"))
         parts.append("</p><p>")
         line("Reply", disposition_words(c))
-        line("Summary", c.summary)
+        if c.contains_phi:
+            parts.append(f"{PHI_NOTICE}<br>")
+        else:
+            line("Summary", c.summary)
         line("Confidence", c.confidence)
         line("Requested times", ", ".join(c.requested_times) if c.requested_times else None)
         if c.objection != Objection.none:

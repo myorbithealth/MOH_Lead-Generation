@@ -68,7 +68,13 @@ def _portal(*rcs, drafts=(), payload=None, outreach=None, contact=None) -> FakeP
     return FakePortal(
         {
             "reply_classifications": list(rcs) or [_rc()],
-            "webhook_events": [{"id": "ev1", "payload": payload if payload is not None else _payload()}],
+            "webhook_events": [
+                {
+                    "id": "ev1",
+                    "processed_at": "2026-12-11T14:00:30+00:00",
+                    "payload": payload if payload is not None else _payload(),
+                }
+            ],
             "email_drafts": list(drafts),
             "contacts": [
                 contact
@@ -177,7 +183,10 @@ def test_failed_send_asks_for_a_human():
     )
     sl = FakeSmartlead()
     assert _run(portal, sl)["sent"] == 1
-    body = _forwards(sl)[0][2]["body_html"]
+    kwargs = _forwards(sl)[0][2]
+    assert kwargs["subject"] == "Lead replied (interested): BrandRx - auto-reply FAILED, needs you"
+    assert "auto-replied with the booking link" not in kwargs["subject"]
+    body = kwargs["body_html"]
     assert "Needs you. The reply approved automatically did not go out" in body
     assert "send failed: Smartlead 400: no thread" in body
 
@@ -316,3 +325,153 @@ def test_no_campaign_id_anywhere_is_unroutable():
 def test_notify_replies_without_a_key_is_skipped(monkeypatch):
     monkeypatch.setattr(settings, "smartlead_api_key", "")
     assert notify_replies(_portal()) == {"skipped_no_key": 1}
+
+
+# ---------------------------------------------------------------------- review fixes
+def test_queued_auto_reply_waits_for_the_send_outcome():
+    """An auto-approved draft not sent yet (Smartlead was down for send-approved) is not announced."""
+    portal = _portal(drafts=[_draft(status="approved", sent_at=None)])
+    sl = FakeSmartlead()
+    stats = _run(portal, sl)
+    assert stats["retry"] == 1 and stats["sent"] == 0
+    assert _forwards(sl) == []
+    assert portal.tables["reply_classifications"][0]["notified_at"] is None
+
+    # next hour the send went through: notified with the real outcome
+    portal.tables["email_drafts"][0].update(status="sent", sent_at="2026-12-11T15:17:00+00:00")
+    assert _run(portal, sl)["sent"] == 1
+    assert _forwards(sl)[0][2]["subject"].endswith(" - auto-replied with the booking link")
+
+
+def test_unfinished_webhook_event_is_retried_without_marking():
+    portal = _portal()
+    portal.tables["webhook_events"][0]["processed_at"] = None
+    sl = FakeSmartlead()
+    stats = _run(portal, sl)
+    assert stats["retry"] == 1 and _forwards(sl) == []
+    assert portal.tables["reply_classifications"][0]["notified_at"] is None
+
+
+def test_rows_unnotified_for_two_weeks_expire_without_a_forward():
+    portal = _portal(
+        _rc(created_at="2026-11-20T10:00:00+00:00"),
+        _rc(id="rc2", created_at="2026-12-11T14:30:00Z"),
+    )
+    sl = FakeSmartlead()
+    stats = _run(portal, sl)
+    assert stats["expired"] == 1 and stats["sent"] == 1 and stats["pending"] == 2
+    assert len(_forwards(sl)) == 1
+    assert all(r["notified_at"] == NOW.isoformat() for r in portal.tables["reply_classifications"])
+
+
+def test_pending_is_newest_first_and_limited():
+    seen = []
+
+    class Portal(FakePortal):
+        def select(self, table, filters=None, **kwargs):
+            if table == "reply_classifications":
+                seen.append(kwargs)
+            return super().select(table, filters, **kwargs)
+
+    ReplyNotifier(Portal({}), FakeSmartlead()).pending(7)
+    assert seen == [{"order": "created_at.desc", "limit": 7}]
+
+
+def test_row_is_claimed_before_the_forward():
+    portal = _portal()
+    marked_at_send = []
+
+    class Smartlead(FakeSmartlead):
+        def forward_email(self, campaign_id, **kwargs):
+            marked_at_send.append(portal.tables["reply_classifications"][0]["notified_at"])
+            return super().forward_email(campaign_id, **kwargs)
+
+    assert _run(portal, Smartlead())["sent"] == 1
+    assert marked_at_send == [NOW.isoformat()]
+
+
+def test_row_claimed_by_another_run_is_not_forwarded_twice():
+    class Portal(FakePortal):
+        def select(self, table, filters=None, **kwargs):
+            rows = super().select(table, filters, **kwargs)
+            if table == "reply_classifications" and filters == {"notified_at": "is.null"}:
+                for row in self.tables[table]:  # another run claims them right after our read
+                    row["notified_at"] = "2026-12-11T14:59:59+00:00"
+            return rows
+
+    base = _portal()
+    portal = Portal(base.tables)
+    sl = FakeSmartlead()
+    stats = _run(portal, sl)
+    assert stats.get("skipped") == 1 and stats["sent"] == 0
+    assert _forwards(sl) == []
+    assert portal.tables["reply_classifications"][0]["notified_at"] == "2026-12-11T14:59:59+00:00"
+
+
+def test_retryable_error_releases_the_claim_and_a_failed_release_keeps_it():
+    portal = _portal()
+    sl = FakeSmartlead()
+    sl.forward_error = SmartleadError("unavailable", status=502)
+    assert _run(portal, sl)["retry"] == 1
+    assert len(_forwards(sl)) == 1
+    assert portal.tables["reply_classifications"][0]["notified_at"] is None
+
+    class Portal(FakePortal):
+        def patch(self, table, filters, values):
+            if table == "reply_classifications" and values == {"notified_at": None}:
+                raise RuntimeError("portal down")
+            return super().patch(table, filters, values)
+
+    portal = Portal(_portal().tables)
+    assert _run(portal, sl)["retry"] == 1
+    # a lost notification beats a duplicate one
+    assert portal.tables["reply_classifications"][0]["notified_at"] == NOW.isoformat()
+
+
+def test_phi_reply_is_forwarded_without_the_summary():
+    portal = _portal(_rc(contains_phi=True, summary="Patient on 2.4mg semaglutide asks about dosing."))
+    sl = FakeSmartlead()
+    assert _run(portal, sl)["sent"] == 1
+    body = _forwards(sl)[0][2]["body_html"]
+    assert "semaglutide" not in body and "Summary:" not in body
+    assert (
+        "<b>Contains patient or health detail:</b> handle per policy; the classifier summary is withheld."
+        in body
+    )
+
+
+def test_subject_is_one_line_and_capped():
+    portal = _portal()
+    portal.tables["leads"][0]["company_name"] = "Brand\r\nBcc: x@evil.example\t\x00Rx   Inc"
+    sl = FakeSmartlead()
+    assert _run(portal, sl)["sent"] == 1
+    subject = _forwards(sl)[0][2]["subject"]
+    assert subject == "Lead replied (interested): Brand Bcc: x@evil.example Rx Inc"
+
+    lead = {"company_name": "A" * 500}
+    draft = _draft()
+    from moh_leadgen.outreach.process_replies import classification_from_row
+
+    subject = ReplyNotifier.subject(classification_from_row(_rc()), _rc(), lead, draft)
+    assert len(subject) == 200 and subject.endswith(" - auto-replied with the booking link")
+
+
+@pytest.mark.parametrize(
+    ("stats", "code"),
+    [
+        ({"pending": 1, "sent": 1, "unroutable": 0, "failed": 0}, 0),
+        ({"pending": 1, "unroutable": 1, "failed": 0}, 1),
+        ({"pending": 1, "unroutable": 0, "failed": 1}, 1),
+        ({"skipped_no_key": 1}, 0),
+    ],
+)
+def test_notify_command_fails_loudly(monkeypatch, stats, code):
+    from typer.testing import CliRunner
+
+    from moh_leadgen import cli
+    from moh_leadgen.outreach import cli_replies, notify
+
+    monkeypatch.setattr(cli_replies, "_portal", lambda: object())
+    monkeypatch.setattr(notify, "notify_replies", lambda portal, **kwargs: dict(stats))
+    result = CliRunner().invoke(cli.app, ["outreach", "notify"])
+    assert result.exit_code == code, result.output

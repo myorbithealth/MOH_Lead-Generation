@@ -51,6 +51,7 @@ jobs:
       SENDBLUE_API_SECRET_KEY: ${{ secrets.SENDBLUE_API_SECRET_KEY }}
       SENDBLUE_FROM_NUMBER: ${{ vars.SENDBLUE_FROM_NUMBER }}
       LEADGEN_NOTIFY_TO: ${{ vars.LEADGEN_NOTIFY_TO }}
+      LEADGEN_AUTO_REPLY: ${{ vars.LEADGEN_AUTO_REPLY || 'true' }}
       LEADGEN_PORTAL_URL: ${{ vars.LEADGEN_PORTAL_URL || 'https://sales.myorbithealth.com' }}
       HOURLY_ONLY: ${{ github.event.schedule == '17 * * * *' }}
     steps:
@@ -68,7 +69,7 @@ jobs:
           key: leads-db-${{ github.run_id }}
           restore-keys: leads-db-
       - name: Classify replies
-        if: env.SUPABASE_SERVICE_ROLE_KEY != '' && env.ANTHROPIC_API_KEY != ''
+        if: (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.ANTHROPIC_API_KEY != ''
         run: leadgen outreach classify --limit "${{ github.event.inputs.limit || '500' }}"
       - name: Send approved reply drafts (Smartlead)
         if: always() && (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.SMARTLEAD_API_KEY != ''
@@ -77,7 +78,7 @@ jobs:
         if: always() && (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.SMARTLEAD_API_KEY != ''
         run: leadgen outreach notify --limit 100
       - name: Pull Smartlead stats
-        if: always() && env.HOURLY_ONLY != 'true' && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.SMARTLEAD_API_KEY != ''
+        if: always() && env.HOURLY_ONLY != 'true' && (env.SUPABASE_SERVICE_ROLE_KEY != '' || env.LEADGEN_PORTAL_TOKEN != '') && env.SMARTLEAD_API_KEY != ''
         run: leadgen outreach pull-stats
       - name: Inbound texts (SendBlue)
         if: always() && env.SUPABASE_SERVICE_ROLE_KEY != '' && env.SENDBLUE_API_KEY_ID != ''

@@ -169,10 +169,17 @@ def notify_cmd(
         False, "--dry-run", help="Show what would be forwarded; send and write nothing"
     ),
 ):
-    """Forward replies that need a human to the notify_to inboxes (Smartlead forward-email)."""
+    """Forward replies that need a human to the notify_to inboxes (Smartlead forward-email).
+
+    Exits 1 when a reply could not be forwarded (unroutable, or refused by Smartlead), so the
+    Actions step goes red and GitHub's failure email reaches someone.
+    """
     from .notify import notify_replies
 
     stats = notify_replies(_portal(), limit=limit, dry_run=dry_run)
     console.print(stats)
     if dry_run:
         console.print("(dry run, nothing sent or written)")
+    if stats.get("unroutable") or stats.get("failed"):
+        console.print("some replies were not forwarded; answer them from the Smartlead master inbox")
+        raise typer.Exit(1)

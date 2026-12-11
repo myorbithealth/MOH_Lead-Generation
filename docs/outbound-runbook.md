@@ -412,8 +412,18 @@ hours, `Outreach replies` does, in order:
    inboxes in `app_settings.outreach.notify_to`. The forward carries a short summary (company,
    segment, score, contact, what the classifier read) and what already happened, with the lead's
    own message below it. Smartlead 4xx and replies with no Smartlead ids are logged and marked
-   notified (the rep task in the portal still stands); 5xx / 429 / network errors are retried
-   next hour.
+   notified (the rep task in the portal still stands), and the step then exits 1: the run goes
+   red and GitHub's failed-workflow email tells someone to answer that reply from the Smartlead
+   master inbox. 5xx / 429 / network errors are retried next hour. A row is claimed (notified_at
+   set) before the forward goes out, so overlapping runs never send it twice; a retryable error
+   clears the claim. Notify also waits (retries next hour) while the reply's webhook event is not
+   processed yet, and while an auto-approved reply is still queued, so the subject tells the real
+   outcome: " - auto-replied with the booking link" only once it was sent, " - auto-reply FAILED,
+   needs you" when the send failed. Rows are taken newest first; one still unnotified after 14
+   days is marked without a forward (counted `expired`, logged as a warning). A reply that
+   carries patient or health detail is still forwarded (the inboxes are the team's own), but the
+   classifier summary is withheld and the email says to handle it per policy. A reply that is
+   re-classified (`--redo-unclear`, `--event`) is notified again with the new outcome.
 
 **Auto-reply policy.** A reply draft is approved without a rep (`email_drafts.status =
 'approved'`, `auto_approved = true`) only when all of these hold: auto-reply is on; the reply is
@@ -427,8 +437,9 @@ link", and the notification says the booking link went out and whether it was se
 failed.
 
 **Turning auto-reply off.** Set `app_settings.outreach.auto_reply` to `false` in the portal (wins
-over the environment), or the environment variable `LEADGEN_AUTO_REPLY=false` when the portal
-setting is absent. Drafts already approved still go out on the next hourly send; set them back
+over the environment), or the repository variable `LEADGEN_AUTO_REPLY` to `false` when the portal
+setting is absent (both `Outreach replies` and the daily `leadgen` workflow pass it through,
+defaulting to `true`). Drafts already approved still go out on the next hourly send; set them back
 to `pending_approval` in the portal to stop them.
 
 **Who gets notified.** `app_settings.outreach.notify_to` (a list, or a comma-separated string;
@@ -440,3 +451,8 @@ notification.
 **Do not reply to a forwarded notification.** It was sent from the persona mailbox that holds the
 thread, so a reply to it reaches that mailbox, not the lead. Answer by approving the draft in the
 Sales Portal, or from the Smartlead master inbox as the persona.
+
+**Schema.** `email_drafts.auto_approved` and `reply_classifications.notified_at` were added by
+hand to the live portal on 2026-12-11; `supabase/migrations/0004_hands_off_replies.sql` is the
+schema of record for a fresh environment. It also backfills `notified_at` on replies from before
+2026-12-11, so a fresh or restored environment does not forward old replies as new.

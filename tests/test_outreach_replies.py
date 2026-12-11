@@ -745,6 +745,7 @@ def test_redo_reclassifies_unclear_in_place_and_pauses_the_colleague():
     ReplyProcessor(portal, classifier=lambda *a: (_ for _ in ()).throw(AssertionError()), smartlead=sl).run()
     rc_before = portal.tables["reply_classifications"][0]
     assert rc_before["disposition"] == "unclear"
+    portal.tables["reply_classifications"][0]["notified_at"] = "2026-11-27T11:17:00+00:00"
     assert portal.tables["webhook_events"][0]["processed_at"]
 
     # the reply is now in Smartlead's history and says no
@@ -755,6 +756,7 @@ def test_redo_reclassifies_unclear_in_place_and_pauses_the_colleague():
 
     rows = portal.tables["reply_classifications"]
     assert len(rows) == 1 and rows[0]["id"] == rc_before["id"]  # updated, not duplicated
+    assert rows[0]["notified_at"] is None  # notified again with the new outcome
     assert rows[0]["disposition"] == "not_interested" and rows[0]["model"] == "fake"
     assert portal.tables["tasks"][0]["title"].startswith("Reply (not interested)")
     assert ("unsubscribe", 77, 555) in sl.calls  # the person who said no
@@ -869,11 +871,24 @@ def test_out_of_office_with_proposed_times_goes_to_a_rep():
     assert task["title"].startswith("Reply (out of office, proposed times): BrandRx")
 
 
+PROSE_DRAFT = (
+    "Re: your note. Dr. Patel and the team at MyOrbit Health, Inc. can talk at 10:30, "
+    "e.g. Tuesday or Wednesday. Pick any time that suits you here: {{booking_link}}"
+)
+
+
 @pytest.mark.parametrize(
     ("text", "ok"),
     [
         (AUTO_DRAFT, True),
         (AUTO_DRAFT + " See https://myorbithealth.com too.", False),
+        (AUTO_DRAFT + " Or see www.myorbithealth.com first.", False),
+        (AUTO_DRAFT + " Or use evil.example/x instead.", False),
+        (AUTO_DRAFT + " Or use calendly.com/grant instead.", False),
+        (AUTO_DRAFT + " Or write to mailto:grant@myorbit", False),
+        (AUTO_DRAFT + " Or call tel:+15555550100 today.", False),
+        (AUTO_DRAFT + " Or ftp://files.example/deck too.", False),
+        (PROSE_DRAFT, True),
         (AUTO_DRAFT.replace("glad it is useful.", "great to hear!"), False),
         (AUTO_DRAFT.replace("glad it is useful.", "glad — it is useful."), False),
         ("Grab a slot: {{booking_link}}", False),
