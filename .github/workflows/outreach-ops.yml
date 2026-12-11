@@ -14,7 +14,7 @@ on:
         description: "What to run"
         required: true
         type: choice
-        options: [lead-status, lead-pause, lead-resume, reclassify-unclear, reclassify-event, classify, pull-stats, usage]
+        options: [lead-status, lead-pause, lead-resume, reclassify-unclear, reclassify-event, classify, pull-stats, usage, enrich-domain]
       campaign_id:
         description: "Smartlead campaign id (lead-* actions)"
         default: ""
@@ -26,6 +26,9 @@ on:
         default: ""
       event_id:
         description: "Portal webhook_events.id (reclassify-event)"
+        default: ""
+      domain:
+        description: "Domain for enrich-domain"
         default: ""
       limit:
         description: "Most events for classify / reclassify-unclear"
@@ -75,6 +78,7 @@ jobs:
           EMAIL: ${{ github.event.inputs.email }}
           EVENT_ID: ${{ github.event.inputs.event_id }}
           LIMIT: ${{ github.event.inputs.limit || '50' }}
+          DOMAIN: ${{ github.event.inputs.domain }}
         run: |
           set -euo pipefail
           usage_report() {  # what is paid for vs what is used: mailboxes, campaigns, Hunter, sendable backlog
@@ -101,8 +105,8 @@ jobs:
             echo "## sendable backlog (gate dry run)"
             leadgen outreach plan --top 15 || true
           }
-          run_action() {  # action campaign_id lead_id email event_id limit
-            local action="$1" campaign="$2" lead="$3" email="$4" event="$5" limit="${6:-50}"
+          run_action() {  # action campaign_id lead_id email event_id limit domain
+            local action="$1" campaign="$2" lead="$3" email="$4" event="$5" limit="${6:-50}" domain="${7:-}"
             local lead_args=(--campaign "$campaign")
             [ -n "$lead" ] && lead_args+=(--lead-id "$lead")
             [ -n "$email" ] && lead_args+=(--email "$email")
@@ -114,12 +118,13 @@ jobs:
               classify) leadgen outreach classify --limit "$limit" ;;
               pull-stats) leadgen outreach pull-stats ;;
               usage) usage_report ;;
+              enrich-domain) leadgen enrich --domain "$domain" --redo --llm --limit 1 --workers 1 ;;
               *) echo "unknown action $action"; echo "::endgroup::"; return 2 ;;
             esac
             echo "::endgroup::"
           }
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            run_action "$ACTION" "$CAMPAIGN_ID" "$LEAD_ID" "$EMAIL" "$EVENT_ID" "$LIMIT"
+            run_action "$ACTION" "$CAMPAIGN_ID" "$LEAD_ID" "$EMAIL" "$EVENT_ID" "$LIMIT" "$DOMAIN"
             exit 0
           fi
           # push: run every request file added or changed by this push, oldest first
@@ -134,6 +139,7 @@ jobs:
             echo "request $f: $(cat "$f")"
             run_action "$(jq -r '.action // ""' "$f")" "$(jq -r '.campaign_id // "" | tostring' "$f")" \
               "$(jq -r '.lead_id // "" | tostring' "$f")" "$(jq -r '.email // ""' "$f")" \
-              "$(jq -r '.event_id // ""' "$f")" "$(jq -r '.limit // 50 | tostring' "$f")" || status=$?
+              "$(jq -r '.event_id // ""' "$f")" "$(jq -r '.limit // 50 | tostring' "$f")" \
+              "$(jq -r '.domain // ""' "$f")" || status=$?
           done
           exit $status

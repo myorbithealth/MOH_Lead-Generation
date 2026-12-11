@@ -11,6 +11,7 @@ so `enrich --redo` only pays again for sites whose content actually changed.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -49,6 +50,39 @@ class Extraction(BaseModel):
     pitch_angle: str = Field(
         description="One sentence on why white-label telehealth infrastructure would help this specific business"
     )
+
+
+def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Pydantic's JSON Schema, made acceptable to Claude's structured outputs.
+
+    The API rejects any object without `additionalProperties: false` (seen 2026-12-11: every
+    extraction failed with 400 "For 'object' type, 'additionalProperties' must be explicitly set
+    to false"), and wants every property listed in `required`; optional fields stay nullable through
+    their `anyOf` with null. `default` and `title` carry nothing the model needs and are dropped.
+    Nested models under `$defs` are walked too.
+    """
+
+    def walk(node: Any, *, is_schema: bool = True) -> None:
+        if isinstance(node, dict):
+            if not is_schema:  # a name -> schema map (`properties`, `$defs`): names are not keywords
+                for value in node.values():
+                    walk(value)
+                return
+            if node.get("type") == "object" or "properties" in node:
+                node["additionalProperties"] = False
+                if isinstance(node.get("properties"), dict):
+                    node["required"] = list(node["properties"])
+            node.pop("default", None)
+            node.pop("title", None)
+            for key, value in node.items():
+                walk(value, is_schema=key not in ("properties", "$defs"))
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    out = copy.deepcopy(schema)
+    walk(out)
+    return out
 
 
 def available() -> bool:
@@ -135,7 +169,7 @@ def extract(
             fallbacks="default",
             output_config={
                 "effort": "low",
-                "format": {"type": "json_schema", "schema": Extraction.model_json_schema()},
+                "format": {"type": "json_schema", "schema": strict_schema(Extraction.model_json_schema())},
             },
             messages=[{"role": "user", "content": prompt}],
         )
