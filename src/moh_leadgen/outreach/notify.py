@@ -294,11 +294,25 @@ class ReplyNotifier:
         parts.append("</p>")
 
         parts.append("<p><b>What happened</b><br>")
-        if draft and draft.get("auto_approved"):
-            parts.append(
-                "Grant's mailbox already answered with the booking link. "
-                f"Status: {_esc(self._send_status(draft))}.</p>"
-            )
+        status = (draft or {}).get("status")
+        answered = bool(draft) and (
+            draft.get("auto_approved")
+            or status in ("sent", "approved", "send_failed")
+            or draft.get("sent_at")
+        )
+        if answered:
+            how = "automatically" if draft.get("auto_approved") else "after approval in the Sales Portal"
+            if status == "send_failed":
+                parts.append(
+                    f"Needs you. The reply approved {how} did not go out "
+                    f"({_esc(self._send_status(draft))}). Answer from the Smartlead master inbox as the "
+                    "persona.</p>"
+                )
+            else:
+                parts.append(
+                    f"The persona mailbox that holds the thread answered with the reply below ({how}). "
+                    f"Status: {_esc(self._send_status(draft))}.</p>"
+                )
             parts.append(f"<blockquote>{_esc(draft.get('body'))}</blockquote>")
         elif draft:
             parts.append(

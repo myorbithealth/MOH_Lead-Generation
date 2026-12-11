@@ -118,7 +118,7 @@ def test_auto_replied_lead_is_forwarded_once_with_the_send_status():
     assert kwargs["subject"] == ("Lead replied (interested): BrandRx - auto-replied with the booking link")
     body = kwargs["body_html"]
     assert "Wants pricing and a call next week." in body
-    assert "already answered with the booking link" in body
+    assert "answered with the reply below (automatically)" in body and "Needs you" not in body
     assert "sent at 2026-12-11T14:17:00+00:00" in body
     assert "https://cal.example/grant" in body and "Dana Lee" in body and "Founder" in body
     assert "glp1_competitor" in body and "healthie" in body
@@ -154,6 +154,32 @@ def test_forward_email_joins_recipients_for_the_api():
         },
     )
     assert seen[1][2] == {"message_id": "m", "stats_id": "s", "to_emails": "a@x.com"}
+
+
+def test_rep_approved_draft_is_reported_as_answered_not_needs_you():
+    """A draft a rep approved in the portal (not auto) that already went out must not read as pending."""
+    portal = _portal(
+        _rc(disposition="out_of_office", requested_times=["Tuesday next week"]),
+        drafts=[_draft(auto_approved=False, status="sent")],
+    )
+    sl = FakeSmartlead()
+    assert _run(portal, sl)["sent"] == 1
+    kwargs = _forwards(sl)[0][2]
+    assert kwargs["subject"] == "Lead replied (out of office, proposed times): BrandRx"
+    body = kwargs["body_html"]
+    assert "after approval in the Sales Portal" in body and "sent at 2026-12-11T14:17:00+00:00" in body
+    assert "Needs you" not in body and "https://cal.example/grant" in body
+
+
+def test_failed_send_asks_for_a_human():
+    portal = _portal(
+        drafts=[_draft(status="send_failed", sent_at=None, send_error="Smartlead 400: no thread")],
+    )
+    sl = FakeSmartlead()
+    assert _run(portal, sl)["sent"] == 1
+    body = _forwards(sl)[0][2]["body_html"]
+    assert "Needs you. The reply approved automatically did not go out" in body
+    assert "send failed: Smartlead 400: no thread" in body
 
 
 def test_pending_draft_says_needs_you_with_the_draft_text():
